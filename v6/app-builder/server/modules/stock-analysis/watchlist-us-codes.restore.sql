@@ -5,19 +5,23 @@
 -- 墓碑记录保留在备份表中，需要恢复删除记录时由应用层按备份表内容重新迁入。
 BEGIN;
 
--- ---------- 1. 重新放开双市场 CHECK（动态定位 code 列 CHECK，不依赖默认约束名） ----------
+-- ---------- 1. 重新放开双市场 CHECK（动态定位 code 列代码格式 CHECK，不依赖默认约束名；多列 / 无关约束保留） ----------
 DO $$
 DECLARE
   cname text;
+  code_attnum smallint;
 BEGIN
+  SELECT attnum INTO code_attnum
+  FROM pg_attribute
+  WHERE attrelid = 'kline_watchlist'::regclass AND attname = 'code';
+
   FOR cname IN
     SELECT conname FROM pg_constraint
     WHERE conrelid = 'kline_watchlist'::regclass
       AND contype = 'c'
-      AND conkey @> ARRAY[
-        (SELECT attnum FROM pg_attribute
-          WHERE attrelid = 'kline_watchlist'::regclass AND attname = 'code')
-      ]
+      AND array_length(conkey, 1) = 1
+      AND conkey[1] = code_attnum
+      AND pg_get_constraintdef(pg_constraint.oid) ~ '\[0-9\]\{6\}'
   LOOP
     EXECUTE format('ALTER TABLE kline_watchlist DROP CONSTRAINT %I', cname);
   END LOOP;

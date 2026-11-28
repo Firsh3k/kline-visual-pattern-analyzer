@@ -91,19 +91,23 @@ WHERE EXISTS (
   WHERE e !~ '^[0-9]{6}$'
 );
 
--- ---------- 4. 恢复基线六位数字 CHECK（按 pg_constraint 动态定位 code 列 CHECK） ----------
+-- ---------- 4. 恢复基线六位数字 CHECK（动态定位 code 列代码格式 CHECK，多列 / 无关约束保留） ----------
 DO $$
 DECLARE
   cname text;
+  code_attnum smallint;
 BEGIN
+  SELECT attnum INTO code_attnum
+  FROM pg_attribute
+  WHERE attrelid = 'kline_watchlist'::regclass AND attname = 'code';
+
   FOR cname IN
     SELECT conname FROM pg_constraint
     WHERE conrelid = 'kline_watchlist'::regclass
       AND contype = 'c'
-      AND conkey @> ARRAY[
-        (SELECT attnum FROM pg_attribute
-          WHERE attrelid = 'kline_watchlist'::regclass AND attname = 'code')
-      ]
+      AND array_length(conkey, 1) = 1
+      AND conkey[1] = code_attnum
+      AND pg_get_constraintdef(pg_constraint.oid) ~ '\[0-9\]\{6\}'
   LOOP
     EXECUTE format('ALTER TABLE kline_watchlist DROP CONSTRAINT %I', cname);
   END LOOP;

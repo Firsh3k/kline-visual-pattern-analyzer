@@ -18,20 +18,25 @@
 
 BEGIN;
 
--- 1) 去掉 code 列上现存的 CHECK 约束。不依赖 PostgreSQL 默认约束名（<表>_<列>_check）：
---    按 pg_constraint 找 conkey 指向 code 列的 CHECK，逐个动态 DROP；主键 / state 检查不受影响。
+-- 1) 去掉 code 列上现存的代码格式 CHECK。不依赖 PostgreSQL 默认约束名（<表>_<列>_check）：
+--    按 pg_constraint 动态定位，且只命中「单列挂在 code 列、定义为六位数字 / 双市场代码正则」的 CHECK；
+--    多列 CHECK、code 非空等其它业务约束、主键 / state 检查一律不在 DROP 范围。
 DO $$
 DECLARE
   cname text;
+  code_attnum smallint;
 BEGIN
+  SELECT attnum INTO code_attnum
+  FROM pg_attribute
+  WHERE attrelid = 'kline_watchlist'::regclass AND attname = 'code';
+
   FOR cname IN
     SELECT conname FROM pg_constraint
     WHERE conrelid = 'kline_watchlist'::regclass
       AND contype = 'c'
-      AND conkey @> ARRAY[
-        (SELECT attnum FROM pg_attribute
-          WHERE attrelid = 'kline_watchlist'::regclass AND attname = 'code')
-      ]
+      AND array_length(conkey, 1) = 1
+      AND conkey[1] = code_attnum
+      AND pg_get_constraintdef(pg_constraint.oid) ~ '\[0-9\]\{6\}'
   LOOP
     EXECUTE format('ALTER TABLE kline_watchlist DROP CONSTRAINT %I', cname);
   END LOOP;

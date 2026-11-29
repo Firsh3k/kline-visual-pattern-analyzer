@@ -13,13 +13,20 @@ const ts = require('typescript');
 const { loadPage, PAGE } = require('./v4_page_harness');
 
 const ROOT = path.resolve(__dirname, '..', '..');
-const SRC = path.join(ROOT, 'v6', 'app-builder', 'server', 'modules', 'stock-analysis', 'watchlist-store.ts');
-const out = ts.transpileModule(fs.readFileSync(SRC, 'utf8'), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-});
-const mod = { exports: {} };
-vm.runInThisContext(`(function (module, exports, require) {${out.outputText}\n})`)(mod, mod.exports, require);
-const W = mod.exports;
+const DIR = path.join(ROOT, 'v6', 'app-builder', 'server', 'modules', 'stock-analysis');
+const SRC = path.join(DIR, 'watchlist-store.ts');
+function compile(file, requireMap) {
+  const out = ts.transpileModule(fs.readFileSync(path.join(DIR, file), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  });
+  const mod = { exports: {} };
+  const req = (n) => (n in requireMap ? requireMap[n] : require(n));
+  vm.runInThisContext(`(function (module, exports, require) {${out.outputText}\n})`)(mod, mod.exports, req);
+  return mod.exports;
+}
+const dataMod = compile('us-exchange-map.data.ts', {});
+const pureMod = compile('stock-analysis.pure.ts', { './us-exchange-map.data': dataMod });
+const W = compile('watchlist-store.ts', { './stock-analysis.pure': pureMod });
 
 let passed = 0, failed = 0;
 async function test(name, fn) {
@@ -236,6 +243,63 @@ function open(server, localStorage = {}) {
     assert.ok(/添加失败/.test(p.sandbox.document.getElementById('syncStatus').textContent));
     assert.strictEqual(p.storage.kline_watchlist_v1, JSON.stringify(['600519']), '本机旧数据不应被改动');
     assert.ok(!p.storage.kline_watchlist_migrated_server_v1, '迁入失败时不应标记为已迁入');
+  });
+
+  console.log('R84-3：>200 分批走 /api/scan/jobs，失败数跨批累计');
+  await test('页面 analyzeAllWatchlist 提交两个 job（各 ≤200）；第一批失败 1，第二批进行中仍累计显示失败 1；最终汇总 成功200/失败1', async () => {
+    const wl = new W.Watchlist(new W.MemoryWatchlistStore(), () => new Date());
+    await wl.init();
+    const FAIL = '600999';   // 缺 fixture 的失败样本
+    const valid = Array.from({ length: 200 }, (_, i) => String(600000 + i));
+    await wl.add(FAIL);
+    for (const c of valid) await wl.add(c);
+    const jobs = new Map();
+    const postBodies = [];
+    let seq = 0;
+    const res = (status, body) => ({ ok: status < 400, status, json: async () => body, text: async () => JSON.stringify(body) });
+    const fetch = async (url, init = {}) => {
+      const method = init.method || 'GET';
+      const p = url.replace(/^.*\/api/, '');
+      const body = init.body ? JSON.parse(init.body) : undefined;
+      if (p === '/watchlist' && method === 'GET') return res(200, await wl.view());
+      if (p === '/scan/jobs' && method === 'POST') {
+        postBodies.push(body.codes.slice());
+        const id = `job-${++seq}`;
+        jobs.set(id, { codes: body.codes.slice(), polls: 0 });
+        return res(200, { job_id: id });
+      }
+      const m = p.match(/^\/scan\/jobs\/(.+)$/);
+      if (m && method === 'GET') {
+        const job = jobs.get(m[1]);
+        job.polls++;
+        const fail = job.codes.includes(FAIL);
+        if (job.polls === 1) {
+          return res(200, { status: 'running', done: 20, total: job.codes.length, failed_count: fail ? 1 : 0, matched: 0, items: [], failed: [] });
+        }
+        const okItems = job.codes.filter((c) => c !== FAIL).map((c) => ({ code: c, name: c, signal_rule_version: 'signals-1', price: 10, pct_num: 0, bull_top: null, bear_top: null, as_of: '' }));
+        return res(200, { status: 'done', finished_at: new Date().toISOString(), done: job.codes.length, total: job.codes.length, failed_count: fail ? 1 : 0, matched: 0, items: okItems, failed: fail ? [{ code: FAIL, reason: '缺 fixture' }] : [] });
+      }
+      return res(404, { message: 'no route' });
+    };
+    const p = loadPage({ fetch, immediateTimers: true, exports: ['analyzeAllWatchlist', 'getWatchlist'] });
+    const statusEl = p.sandbox.document.getElementById('batchStatus');
+    const snaps = [];
+    Object.defineProperty(statusEl, 'innerHTML', { get: () => statusEl._html || '', set: (v) => { statusEl._html = v; snaps.push(v); }, configurable: true });
+    await until(() => vm.runInContext('watchlistState', p.sandbox).loaded);
+    await p.x.analyzeAllWatchlist();
+
+    assert.strictEqual(postBodies.length, 2, `应提交 2 个 job：${postBodies.map(b => b.length)}`);
+    assert.deepStrictEqual([postBodies[0].length, postBodies[1].length], [200, 1]);
+    for (const b of postBodies) assert.ok(b.length <= 200, '每个 job 的 codes 必须 ≤200');
+    const running = snaps.filter((s) => /分析中/.test(s));
+    const chunk2Running = running.filter((s) => /第 2\/2 批/.test(s));
+    assert.ok(chunk2Running.length >= 1, '第二批应有进度快照');
+    const chunk2Last = chunk2Running[chunk2Running.length - 1];
+    assert.ok(/失败 1/.test(chunk2Last), `第二批进行中应累计显示失败 1：${chunk2Last}`);
+    assert.ok(!/失败 0/.test(chunk2Last), '不能把前批失败数清零');
+    const final = snaps[snaps.length - 1];
+    assert.ok(/成功200只/.test(final), `最终成功数：${final}`);
+    assert.ok(/失败1只/.test(final), `最终失败数：${final}`);
   });
 
   const dbUrl = process.env.TEST_DATABASE_URL;

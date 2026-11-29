@@ -25,8 +25,10 @@ function compile(file, requireMap) {
   vm.runInThisContext(`(function (module, exports, require) {${out.outputText}\n})`)(mod, mod.exports, (n) => (n in requireMap ? requireMap[n] : require(n)));
   return mod.exports;
 }
-const WL = compile('watchlist-store.ts', {});
-const CS = compile('custom-sector-store.ts', { './watchlist-store': WL });
+const dataMod = compile('us-exchange-map.data.ts', {});
+const pureMod = compile('stock-analysis.pure.ts', { './us-exchange-map.data': dataMod });
+const WL = compile('watchlist-store.ts', { './stock-analysis.pure': pureMod });
+const CS = compile('custom-sector-store.ts', { './watchlist-store': WL, './stock-analysis.pure': pureMod });
 
 let passed = 0, failed = 0;
 async function test(name, fn) {
@@ -114,6 +116,48 @@ async function suite(label, makeStore) {
     await assert.rejects(() => c.put('ok', { codes: ['60000'] }), (e) => e.statusCode === 400 && /6 位数字/.test(e.message));
     await assert.rejects(() => c.put('ok', { codes: [] }), (e) => e.statusCode === 400);
     await assert.rejects(() => c.put('ok', { codes: Array.from({ length: 201 }, (_, i) => String(600000 + i)) }), (e) => e.statusCode === 400 && /200/.test(e.message));
+  });
+
+  await test('FIR-48：自定义板块可存 A 股 + 美股混合；归一化大写、去重', async () => {
+    const c = await fresh();
+    const v = await c.put('混合', { codes: ['600519', 'aapl', ' BRK.B ', 'AAPL'] });
+    assert.strictEqual(v.result, 'created');
+    assert.deepStrictEqual(v.items[0].codes, ['600519', 'AAPL', 'BRK.B']);
+  });
+
+  await test('FIR-48：板块成分未登记美股 / 格式错误分开拒绝（UNSUPPORTED_CODE / INVALID_CODE）', async () => {
+    const c = await fresh();
+    await assert.rejects(() => c.put('未登记', { codes: ['ZZZZ'] }), e => e.statusCode === 400 && e.errorCode === 'UNSUPPORTED_CODE');
+    await assert.rejects(() => c.put('格式错', { codes: ['60051'] }), e => e.statusCode === 400 && e.errorCode === 'INVALID_CODE');
+  });
+
+  await test('FIR-48：迁入混合板块；错误 / 未登记成分被过滤，合法成分保留', async () => {
+    const c = await fresh();
+    const v = await c.importLocal({ sectors: { 混合: ['600519', 'nvda', 'ZZZZ', 'bad'], 空板块: ['ZZZZ'] } });
+    assert.deepStrictEqual(v.items.map(i => [i.name, i.codes]), [['混合', ['600519', 'NVDA']]]);
+    assert.deepStrictEqual(v.skipped, ['空板块']);
+    const codes = plain(v.skipped_codes);
+    assert.deepStrictEqual(codes.filter(x => x.sector === '混合' && x.reason === 'unsupported').map(x => x.code), ['ZZZZ', 'BAD']);
+    assert.deepStrictEqual(codes.filter(x => x.sector === '混合' && x.reason === 'invalid'), []);
+    assert.deepStrictEqual(v.skipped_sectors.filter(x => x.reason === 'empty').map(x => x.sector), ['空板块']);
+  });
+
+  await test('R84-2：导入同样受单板块 200 上限；超出 / 未支持 / 格式错误逐条分类反馈，不整板块失败、不静默截断', async () => {
+    const c = await fresh();
+    const codes201 = Array.from({ length: 201 }, (_, i) => String(600000 + i));   // 600000..600200，均为合法 A 股
+    const v = await c.importLocal({ sectors: { 超限: [...codes201, 'ZZZZ', '60051'], 空板块: ['ZZZZ', 'bad'] } });
+    const sec = v.items.find((i) => i.name === '超限');
+    assert.ok(sec, '超限板块应在容量内保留');
+    assert.strictEqual(sec.codes.length, 200, '导入只保留前 200 只');
+    assert.deepStrictEqual(sec.codes.slice(0, 3), ['600000', '600001', '600002']);
+    const codes = plain(v.skipped_codes);
+    assert.deepStrictEqual(codes.filter(x => x.sector === '超限' && x.reason === 'limit').map(x => x.code), ['600200']);
+    assert.deepStrictEqual(codes.filter(x => x.sector === '超限' && x.reason === 'unsupported').map(x => x.code), ['ZZZZ']);
+    assert.deepStrictEqual(codes.filter(x => x.sector === '超限' && x.reason === 'invalid').map(x => x.code), ['60051']);
+    assert.deepStrictEqual(v.skipped_sectors.filter(x => x.reason === 'empty').map(x => x.sector), ['空板块']);
+    assert.ok(v.skipped.includes('空板块'));
+    // 普通保存的拒绝行为不变
+    await assert.rejects(() => c.put('超限单', { codes: Array.from({ length: 201 }, (_, i) => String(600300 + i)) }), e => e.statusCode === 400 && /200/.test(e.message));
   });
 
   await test('QA R80-1：已有 50 个再迁入 1 个 → 不加入、列在 over_limit、数据与 rev 不变', async () => {
@@ -391,8 +435,49 @@ async function suite(label, makeStore) {
     const legacy = JSON.stringify({ 本机1: ['600001'], 本机2: ['600002'] });
     const p = open(srv, { kline_custom_sectors_v1: legacy });
     await until(() => p.state().loaded && p.state().notice);
-    assert.ok(/2 个自定义板块因超过全站 50 个上限未迁入：本机1、本机2/.test(p.chips()), p.chips().slice(0, 300));
+    assert.ok(/超过全站 50 个上限未迁入 2 个：本机1、本机2/.test(p.chips()), p.chips().slice(0, 300));
     assert.strictEqual(p.storage.kline_custom_sectors_v1, legacy);
+  });
+
+  await test('R84-2：手动 JSON 导入展示分类跳过明细（unsupported / invalid / limit），不只报「导入完成」', async () => {
+    const sectorImport = {
+      items: [], tombstones: [], rev: 0, added: 2, over_limit: [],
+      skipped_codes: [
+        { sector: 'X', code: 'ZZZZ', reason: 'unsupported' },
+        { sector: 'X', code: 'BAD', reason: 'unsupported' },
+        { sector: 'X', code: '60051', reason: 'invalid' },
+        { sector: 'X', code: '600200', reason: 'limit' },
+      ],
+      skipped_sectors: [],
+    };
+    const calls = [];
+    const res = (s, b) => ({ ok: s < 400, status: s, json: async () => b, text: async () => JSON.stringify(b) });
+    const fetch = async (u, init = {}) => {
+      const method = init.method || 'GET';
+      const p = decodeURIComponent(u.replace(/^.*\/api/, ''));
+      calls.push(`${method} ${p}`);
+      if (p === '/watchlist/import' && method === 'POST') return res(201, { items: [], tombstones: [], rev: 0, added: 12, deleted: 0, skipped: [] });
+      if (p === '/custom-sectors/import' && method === 'POST') return res(201, sectorImport);
+      if (p === '/watchlist') return res(200, { items: [], tombstones: [], rev: 0 });
+      if (p === '/custom-sectors') return res(200, { items: [], tombstones: [], rev: 0 });
+      return res(404, { message: 'stub' });
+    };
+    const p = loadPage({ fetch, immediateTimers: true, exports: ['importConfigFromFile'] });
+    class FakeReader { readAsText(file) { setImmediate(() => this.onload({ target: { result: file.content } })); } }
+    p.sandbox.FileReader = FakeReader;
+    const config = {
+      watchlist: ['600519'], tombstones: [],
+      customSectors: { X: ['600519', 'ZZZZ', 'BAD', '60051', '600200'] },
+    };
+    p.x.importConfigFromFile({ target: { files: [{ content: JSON.stringify(config) }], value: '' } });
+    for (let i = 0; i < 10; i++) await tick();
+    const msg = p.sandbox.document.getElementById('syncStatus').textContent;
+    assert.ok(/导入完成：新增 12 只/.test(msg), msg);
+    assert.ok(/自定义板块新增 2 个/.test(msg), msg);
+    assert.ok(/未支持代码 ZZZZ、BAD/.test(msg), msg);
+    assert.ok(/格式错误 60051/.test(msg), msg);
+    assert.ok(/超出单板块 200 只上限未写入 1 只（600200）/.test(msg), msg);
+    assert.ok(calls.includes('POST /custom-sectors/import'), calls.join(','));
   });
 
   await test('迟到的旧读取不覆盖已完成的更新（rev 不倒退）', async () => {

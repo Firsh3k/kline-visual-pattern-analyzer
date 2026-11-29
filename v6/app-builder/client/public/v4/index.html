@@ -3476,14 +3476,16 @@ async function analyzeAllWatchlist() {
   const chunks = [];
   for (let i = 0; i < codes.length; i += MAX_BATCH) chunks.push(codes.slice(i, i + MAX_BATCH));
   const failed = [];
-  let okCount = 0, doneTotal = 0;
+  let okCount = 0, doneTotal = 0, priorFailed = 0;
   try {
     for (let bi = 0; bi < chunks.length; bi++) {
       const chunk = chunks[bi];
       const batchLabel = chunks.length > 1 ? `（第 ${bi + 1}/${chunks.length} 批）` : '';
       const view = await runScanJob(chunk, {}, v => {
         const done = doneTotal + v.done;
-        status.innerHTML = `<span style="color:#f39c12;">Python Core 分析中：${done}/${codes.length}${v.failed_count ? `（失败 ${v.failed_count}）` : ''}${batchLabel}…</span>`;
+        // 失败数跨批累计：前面各批已完成失败数 + 本批进行中的失败数
+        const failedTotal = priorFailed + (v.failed_count || 0);
+        status.innerHTML = `<span style="color:#f39c12;">Python Core 分析中：${done}/${codes.length}${failedTotal ? `（失败 ${failedTotal}）` : ''}${batchLabel}…</span>`;
       });
       doneTotal += chunk.length;
       for (const it of (view.items || [])) {
@@ -3494,6 +3496,7 @@ async function analyzeAllWatchlist() {
         okCount++;
       }
       failed.push(...(view.failed || []));
+      priorFailed = failed.length;
     }
 
     renderWatchlistTags();
@@ -3637,8 +3640,21 @@ async function refreshCustomSectors() {
   try {
     const migrated = await migrateLegacyCustomSectors();
     if (!migrated) await customSectorRequest('GET');
-    if (migrated && Array.isArray(migrated.over_limit) && migrated.over_limit.length) {
-      customSectorState.notice = `本机原有的 ${migrated.over_limit.length} 个自定义板块因超过全站 50 个上限未迁入：${migrated.over_limit.slice(0, 5).join('、')}${migrated.over_limit.length > 5 ? ' 等' : ''}（本机旧数据未删除）`;
+    if (migrated) {
+      const parts = [];
+      if (Array.isArray(migrated.over_limit) && migrated.over_limit.length) {
+        parts.push(`超过全站 50 个上限未迁入 ${migrated.over_limit.length} 个：${migrated.over_limit.slice(0, 5).join('、')}${migrated.over_limit.length > 5 ? ' 等' : ''}`);
+      }
+      const sc = Array.isArray(migrated.skipped_codes) ? migrated.skipped_codes : [];
+      const byReason = { invalid: [], unsupported: [], limit: [] };
+      for (const x of sc) { if (byReason[x.reason]) byReason[x.reason].push(x.code); }
+      if (byReason.unsupported.length) parts.push(`未支持代码 ${byReason.unsupported.slice(0, 5).join('、')}${byReason.unsupported.length > 5 ? ' 等' : ''}`);
+      if (byReason.invalid.length) parts.push(`格式错误 ${byReason.invalid.slice(0, 5).join('、')}${byReason.invalid.length > 5 ? ' 等' : ''}`);
+      if (byReason.limit.length) parts.push(`超出单板块 200 只上限未写入 ${byReason.limit.length} 只`);
+      const ss = Array.isArray(migrated.skipped_sectors) ? migrated.skipped_sectors : [];
+      const empty = ss.filter((x) => x.reason === 'empty').map((x) => x.sector);
+      if (empty.length) parts.push(`无有效代码未迁入 ${empty.length} 个板块`);
+      customSectorState.notice = parts.length ? `本机旧数据迁入：${parts.join('；')}（本机旧数据未删除）` : null;
     }
   } catch (e) {
     customSectorState.error = e.message || String(e);

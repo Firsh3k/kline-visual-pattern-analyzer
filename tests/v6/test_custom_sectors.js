@@ -136,6 +136,28 @@ async function suite(label, makeStore) {
     const v = await c.importLocal({ sectors: { 混合: ['600519', 'nvda', 'ZZZZ', 'bad'], 空板块: ['ZZZZ'] } });
     assert.deepStrictEqual(v.items.map(i => [i.name, i.codes]), [['混合', ['600519', 'NVDA']]]);
     assert.deepStrictEqual(v.skipped, ['空板块']);
+    const codes = plain(v.skipped_codes);
+    assert.deepStrictEqual(codes.filter(x => x.sector === '混合' && x.reason === 'unsupported').map(x => x.code), ['ZZZZ', 'BAD']);
+    assert.deepStrictEqual(codes.filter(x => x.sector === '混合' && x.reason === 'invalid'), []);
+    assert.deepStrictEqual(v.skipped_sectors.filter(x => x.reason === 'empty').map(x => x.sector), ['空板块']);
+  });
+
+  await test('R84-2：导入同样受单板块 200 上限；超出 / 未支持 / 格式错误逐条分类反馈，不整板块失败、不静默截断', async () => {
+    const c = await fresh();
+    const codes201 = Array.from({ length: 201 }, (_, i) => String(600000 + i));   // 600000..600200，均为合法 A 股
+    const v = await c.importLocal({ sectors: { 超限: [...codes201, 'ZZZZ', '60051'], 空板块: ['ZZZZ', 'bad'] } });
+    const sec = v.items.find((i) => i.name === '超限');
+    assert.ok(sec, '超限板块应在容量内保留');
+    assert.strictEqual(sec.codes.length, 200, '导入只保留前 200 只');
+    assert.deepStrictEqual(sec.codes.slice(0, 3), ['600000', '600001', '600002']);
+    const codes = plain(v.skipped_codes);
+    assert.deepStrictEqual(codes.filter(x => x.sector === '超限' && x.reason === 'limit').map(x => x.code), ['600200']);
+    assert.deepStrictEqual(codes.filter(x => x.sector === '超限' && x.reason === 'unsupported').map(x => x.code), ['ZZZZ']);
+    assert.deepStrictEqual(codes.filter(x => x.sector === '超限' && x.reason === 'invalid').map(x => x.code), ['60051']);
+    assert.deepStrictEqual(v.skipped_sectors.filter(x => x.reason === 'empty').map(x => x.sector), ['空板块']);
+    assert.ok(v.skipped.includes('空板块'));
+    // 普通保存的拒绝行为不变
+    await assert.rejects(() => c.put('超限单', { codes: Array.from({ length: 201 }, (_, i) => String(600300 + i)) }), e => e.statusCode === 400 && /200/.test(e.message));
   });
 
   await test('QA R80-1：已有 50 个再迁入 1 个 → 不加入、列在 over_limit、数据与 rev 不变', async () => {
@@ -413,7 +435,7 @@ async function suite(label, makeStore) {
     const legacy = JSON.stringify({ 本机1: ['600001'], 本机2: ['600002'] });
     const p = open(srv, { kline_custom_sectors_v1: legacy });
     await until(() => p.state().loaded && p.state().notice);
-    assert.ok(/2 个自定义板块因超过全站 50 个上限未迁入：本机1、本机2/.test(p.chips()), p.chips().slice(0, 300));
+    assert.ok(/超过全站 50 个上限未迁入 2 个：本机1、本机2/.test(p.chips()), p.chips().slice(0, 300));
     assert.strictEqual(p.storage.kline_custom_sectors_v1, legacy);
   });
 

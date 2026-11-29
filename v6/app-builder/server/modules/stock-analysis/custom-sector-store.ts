@@ -41,7 +41,19 @@ export interface CustomSectorRow {
 export interface CustomSectorSnapshot { rows: CustomSectorRow[]; rev: number }
 export interface ImportSector { name: string; codes: string[] }
 export interface ImportSectorTombstone { name: string; deletedAt: string }
-export interface ImportResult { added: number; deleted: number; over_limit: string[] }
+/** 逐条代码跳过原因：invalid 格式错误 / unsupported 未在已登记清单 / limit 超出单板块 200 只上限 */
+export interface ImportCodeSkip { sector: string; code: string; reason: 'invalid' | 'unsupported' | 'limit' }
+/** 板块级跳过原因：invalid_name 名称非法 / empty 无有效代码 / duplicate_name 本批重名 / sector_limit 超全站 50 个上限 / invalid_tombstone 删除记录无效 */
+export interface ImportSectorSkip { sector: string; reason: 'invalid_name' | 'empty' | 'duplicate_name' | 'sector_limit' | 'invalid_tombstone'; detail?: string }
+/** 存储层导入结果：仅容量与计数 */
+export interface ImportStoreResult { added: number; deleted: number; over_limit: string[] }
+/** 视图层导入结果：在存储层结果上附带分类跳过明细 */
+export interface ImportResult extends ImportStoreResult {
+  /** 兼容旧调用：被跳过的板块名 / 无效删除记录标签 */
+  skipped: string[];
+  skipped_codes: ImportCodeSkip[];
+  skipped_sectors: ImportSectorSkip[];
+}
 
 export interface CustomSectorStore {
   readonly kind: string;
@@ -51,7 +63,7 @@ export interface CustomSectorStore {
   put(name: string, codes: string[], now: Date, limit: number): Promise<'created' | 'updated' | 'unchanged'>;
   remove(name: string, now: Date): Promise<boolean>;
   /** limit：全站在用板块上限；先应用删除记录，再在剩余容量内按顺序加入，超出的列在 over_limit */
-  importLocal(sectors: ImportSector[], tombstones: ImportSectorTombstone[], now: Date, limit: number): Promise<ImportResult>;
+  importLocal(sectors: ImportSector[], tombstones: ImportSectorTombstone[], now: Date, limit: number): Promise<ImportStoreResult>;
   close?(): Promise<void>;
 }
 
@@ -65,18 +77,24 @@ export function normalizeName(name: unknown): string {
   return n;
 }
 
-/** 迁入用：过滤出合法且已登记的代码；格式错误 / 未登记美股都剔除（不抛错）。返回归一化、去重后的清单。 */
-export function filterImportCodes(codes: unknown): string[] {
-  if (!Array.isArray(codes)) return [];
-  const out: string[] = [];
+/** 迁入用：逐条分类代码，返回归一化去重后的有效清单与逐条跳过明细（不抛错）。 */
+function classifyImportCodes(sector: string, codes: unknown): { valid: string[]; skips: ImportCodeSkip[] } {
+  const valid: string[] = [];
+  const skips: ImportCodeSkip[] = [];
+  if (!Array.isArray(codes)) return { valid, skips };
   for (const raw of codes) {
+    const rawText = String(raw ?? '');
     const s = normalizeCode(raw);
-    if (!s) continue;
-    let valid: string;
-    try { valid = assertSupportedCode(s); } catch { continue; }
-    if (!out.includes(valid)) out.push(valid);
+    if (!s) { skips.push({ sector, code: rawText, reason: 'invalid' }); continue; }
+    let validCode: string;
+    try { validCode = assertSupportedCode(s); }
+    catch (err) {
+      skips.push({ sector, code: s, reason: err instanceof UnsupportedCodeError ? 'unsupported' : 'invalid' });
+      continue;
+    }
+    if (!valid.includes(validCode)) valid.push(validCode);
   }
-  return out;
+  return { valid, skips };
 }
 
 export function normalizeCodes(codes: unknown): string[] {
@@ -474,37 +492,70 @@ export class CustomSectors {
   }
 
   /** 浏览器一次性迁入：sectors 为本机 {名称: 代码[]}（或 [{name, codes}]），tombstones 为 [{name, deletedAt}] */
-  async importLocal(body: unknown): Promise<CustomSectorView & ImportResult & { skipped: string[] }> {
+  async importLocal(body: unknown): Promise<CustomSectorView & ImportResult> {
     const b = (body ?? {}) as { sectors?: unknown; tombstones?: unknown };
     const skipped: string[] = [];
+    const skippedCodes: ImportCodeSkip[] = [];
+    const skippedSectors: ImportSectorSkip[] = [];
     const list: Array<{ name: unknown; codes: unknown }> = Array.isArray(b.sectors)
       ? (b.sectors as any[]).map((s) => ({ name: s?.name, codes: s?.codes }))
       : (b.sectors && typeof b.sectors === 'object' ? Object.entries(b.sectors as object).map(([name, codes]) => ({ name, codes })) : []);
     const sectors: ImportSector[] = [];
+    const seenNames = new Set<string>();
     for (const s of list) {
-      try {
-        const name = normalizeName(s.name);
-        // 迁入时只保留合法且已登记的代码（旧浏览器数据可能混有错误代码 / 未登记美股），一只都不剩就跳过
-        const codes = filterImportCodes(s.codes);
-        if (!codes.length) throw new WatchlistInputError('板块至少要有 1 只股票');
-        if (!sectors.some((x) => x.name === name)) sectors.push({ name, codes });
-      } catch {
-        skipped.push(String(s.name ?? '(无名称)'));
+      let name: string;
+      try { name = normalizeName(s.name); }
+      catch {
+        const label = String(s?.name ?? '(无名称)');
+        skipped.push(label);
+        skippedSectors.push({ sector: label, reason: 'invalid_name' });
+        continue;
       }
+      // 逐条分类：合法已登记入库；格式错误 / 未登记美股进 skipped_codes，不静默剔除
+      const { valid, skips } = classifyImportCodes(name, s.codes);
+      skippedCodes.push(...skips);
+      if (!valid.length) {
+        skipped.push(name);
+        skippedSectors.push({ sector: name, reason: 'empty' });
+        continue;
+      }
+      if (seenNames.has(name)) {
+        skipped.push(name);
+        skippedSectors.push({ sector: name, reason: 'duplicate_name' });
+        continue;
+      }
+      let codes = valid;
+      // 单板块 200 只上限：超出部分不写入，逐条记 limit，整板块不失败
+      if (valid.length > MAX_SECTOR_CODES) {
+        codes = valid.slice(0, MAX_SECTOR_CODES);
+        for (const c of valid.slice(MAX_SECTOR_CODES)) skippedCodes.push({ sector: name, code: c, reason: 'limit' });
+      }
+      seenNames.add(name);
+      sectors.push({ name, codes });
     }
     const tombs: ImportSectorTombstone[] = [];
     for (const t of Array.isArray(b.tombstones) ? b.tombstones : []) {
       const at = new Date(String((t as any)?.deletedAt ?? (t as any)?.deleted_at ?? ''));
       let name: string;
-      try { name = normalizeName((t as any)?.name); } catch { skipped.push('(无效删除记录)'); continue; }
-      if (Number.isNaN(at.getTime())) { skipped.push(name); continue; }
+      try { name = normalizeName((t as any)?.name); }
+      catch {
+        skipped.push('(无效删除记录)');
+        skippedSectors.push({ sector: '(无效删除记录)', reason: 'invalid_tombstone' });
+        continue;
+      }
+      if (Number.isNaN(at.getTime())) {
+        skipped.push(name);
+        skippedSectors.push({ sector: name, reason: 'invalid_tombstone', detail: 'deletedAt 无效' });
+        continue;
+      }
       const now = this.now();
       tombs.push({ name, deletedAt: (at > now ? now : at).toISOString() });
     }
     if (sectors.length > MAX_CUSTOM_SECTORS || tombs.length > 1000) throw new WatchlistInputError('迁入数据过多，请检查本机数据');
     return this.run(async () => {
       const r = await this.store.importLocal(sectors, tombs, this.now(), MAX_CUSTOM_SECTORS);
-      return { ...(await this.buildView()), ...r, skipped };
+      for (const n of r.over_limit) skippedSectors.push({ sector: n, reason: 'sector_limit' });
+      return { ...(await this.buildView()), ...r, skipped, skipped_codes: skippedCodes, skipped_sectors: skippedSectors };
     });
   }
 }

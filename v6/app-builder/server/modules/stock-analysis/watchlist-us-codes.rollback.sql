@@ -1,18 +1,31 @@
 -- FIR-48 回退脚本：恢复 v6-web-1.2.0 兼容的「仅 A 股六位数字」状态。
 -- 由平台 migration 账号执行；应用账号无 DDL / DELETE 权限。可重复执行（幂等）。
 --
--- 设计约束（与迁移演练口径一致）：
---   * 非破坏：美股自选 / 含美股成分的板块 / 删除记录先整行复制到备份表，再做谓词级删除；
---   * 不使用 TRUNCATE、不清空清单；A 股行一行不动；DELETE 全部带明确 WHERE 谓词；
---   * 备份不去重覆盖已存在条目；回退后主表恢复六位数字 CHECK，旧版可正常插入并分析 A 股。
+-- 设计约束（R84-1，按轮次快照）：
+--   * 每一次回退生成一个新的备份轮次（fir48_backup_runs.run_id），本轮把当时的美股自选 /
+--     含美股成分的板块 / 对应墓碑整行落一份完整快照，不在历次备份之间去重；
+--   * 备份与谓词级删除在同一事务内，先对两张主表取 EXCLUSIVE 锁（允许读、阻断写），
+--     拿锁后再备份、再删除，锁持有到 COMMIT，避免写入落在「已备份未删除」窗口被静默抹掉；
+--   * 非破坏：不使用 TRUNCATE、不清空清单；A 股行一行不动；DELETE 全部带明确 WHERE 谓词；
+--   * 快照保留行内最新状态（active / deleted 墓碑、deleted_at、rev、时间戳），
+--     恢复时只取最新一轮快照，不会复活更早一轮的旧 active 状态；
+--   * 表结构演进幂等：CREATE TABLE IF NOT EXISTS + ADD COLUMN IF NOT EXISTS，
+--     可在已经跑过旧版备份脚本的环境上继续使用。
 --
--- 配套恢复：watchlist-us-codes.restore.sql（从备份表逆向回载美股行）。
+-- 配套恢复：watchlist-us-codes.restore.sql（只从最新一轮快照逆向回载）。
 BEGIN;
 
--- ---------- 1. 备份表（与主表同构 + 元数据列） ----------
+-- ---------- 1. 备份表结构（幂等建表 / 补列；旧环境已存在的表补齐 run_id 列） ----------
+CREATE TABLE IF NOT EXISTS fir48_backup_runs (
+  run_id      bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  kind        text NOT NULL DEFAULT 'rollback',
+  snapshot_at timestamptz NOT NULL DEFAULT now(),
+  note        text
+);
+
 CREATE TABLE IF NOT EXISTS fir48_backup_watchlist (
   backup_id    bigint GENERATED ALWAYS AS IDENTITY,
-  backed_up_at timestamptz NOT NULL DEFAULT now(),
+  run_id       bigint,
   source       text NOT NULL,              -- 'us' = 美股自选; 'tombstone' = 删除记录
   code         text,
   state        text,
@@ -21,10 +34,11 @@ CREATE TABLE IF NOT EXISTS fir48_backup_watchlist (
   updated_at   timestamptz,
   rev          bigint
 );
+ALTER TABLE fir48_backup_watchlist ADD COLUMN IF NOT EXISTS run_id bigint;
 
 CREATE TABLE IF NOT EXISTS fir48_backup_sectors (
   backup_id    bigint GENERATED ALWAYS AS IDENTITY,
-  backed_up_at timestamptz NOT NULL DEFAULT now(),
+  run_id       bigint,
   source       text NOT NULL,              -- 'us' = 含美股成分; 'tombstone' = 板块删除记录
   name         text,
   codes_json   text,
@@ -34,55 +48,44 @@ CREATE TABLE IF NOT EXISTS fir48_backup_sectors (
   deleted_at   timestamptz,
   rev          bigint
 );
+ALTER TABLE fir48_backup_sectors ADD COLUMN IF NOT EXISTS run_id bigint;
 
--- ---------- 2a. 备份美股自选（非六位数字代码） ----------
-INSERT INTO fir48_backup_watchlist
-  (source, code, state, added_at, deleted_at, updated_at, rev)
-SELECT 'us', w.code, w.state, w.added_at, w.deleted_at, w.updated_at, w.rev
-FROM kline_watchlist w
-WHERE w.code !~ '^[0-9]{6}$'
-  AND NOT EXISTS (
-    SELECT 1 FROM fir48_backup_watchlist b
-    WHERE b.source = 'us' AND b.code = w.code
+-- ---------- 2. 阻断主表并发写入（允许读），锁持有到本事务 COMMIT ----------
+LOCK TABLE kline_watchlist IN EXCLUSIVE MODE;
+LOCK TABLE kline_custom_sectors IN EXCLUSIVE MODE;
+
+-- ---------- 3. 本轮快照：新 run_id，整行落一份当时状态（含墓碑），不与历次去重 ----------
+DO $$
+DECLARE
+  v_run_id bigint;
+BEGIN
+  INSERT INTO fir48_backup_runs (kind, snapshot_at, note)
+  VALUES ('rollback', now(), 'FIR-48 回退前美股自选 / 混合板块 / 墓碑快照')
+  RETURNING run_id INTO v_run_id;
+
+  -- 3a. 非六位数字自选行（active 美股 + 美股墓碑）整行快照；A 股行不在备份范围。
+  INSERT INTO fir48_backup_watchlist
+    (run_id, source, code, state, added_at, deleted_at, updated_at, rev)
+  SELECT v_run_id,
+         CASE WHEN w.state = 'deleted' THEN 'tombstone' ELSE 'us' END,
+         w.code, w.state, w.added_at, w.deleted_at, w.updated_at, w.rev
+  FROM kline_watchlist w
+  WHERE w.code !~ '^[0-9]{6}$';
+
+  -- 3b. 含美股成分的板块（active 混合板块 + 混合板块墓碑）整行快照。
+  INSERT INTO fir48_backup_sectors
+    (run_id, source, name, codes_json, state, created_at, updated_at, deleted_at, rev)
+  SELECT v_run_id,
+         CASE WHEN c.state = 'deleted' THEN 'tombstone' ELSE 'us' END,
+         c.name, c.codes_json, c.state, c.created_at, c.updated_at, c.deleted_at, c.rev
+  FROM kline_custom_sectors c
+  WHERE EXISTS (
+    SELECT 1 FROM json_array_elements_text(c.codes_json::json) e
+    WHERE e !~ '^[0-9]{6}$'
   );
+END $$;
 
--- ---------- 2b. 备份自选墓碑（删除记录，防止回退后丢失） ----------
-INSERT INTO fir48_backup_watchlist
-  (source, code, state, added_at, deleted_at, updated_at, rev)
-SELECT 'tombstone', w.code, w.state, w.added_at, w.deleted_at, w.updated_at, w.rev
-FROM kline_watchlist w
-WHERE w.state = 'deleted'
-  AND NOT EXISTS (
-    SELECT 1 FROM fir48_backup_watchlist b
-    WHERE b.source = 'tombstone' AND b.code = w.code
-  );
-
--- ---------- 2c. 备份含美股成分的板块 ----------
-INSERT INTO fir48_backup_sectors
-  (source, name, codes_json, state, created_at, updated_at, deleted_at, rev)
-SELECT 'us', c.name, c.codes_json, c.state, c.created_at, c.updated_at, c.deleted_at, c.rev
-FROM kline_custom_sectors c
-WHERE EXISTS (
-  SELECT 1 FROM json_array_elements_text(c.codes_json::json) e
-  WHERE e !~ '^[0-9]{6}$'
-)
-AND NOT EXISTS (
-  SELECT 1 FROM fir48_backup_sectors b
-  WHERE b.source = 'us' AND b.name = c.name
-);
-
--- ---------- 2d. 备份板块墓碑 ----------
-INSERT INTO fir48_backup_sectors
-  (source, name, codes_json, state, created_at, updated_at, deleted_at, rev)
-SELECT 'tombstone', c.name, c.codes_json, c.state, c.created_at, c.updated_at, c.deleted_at, c.rev
-FROM kline_custom_sectors c
-WHERE c.state = 'deleted'
-  AND NOT EXISTS (
-    SELECT 1 FROM fir48_backup_sectors b
-    WHERE b.source = 'tombstone' AND b.name = c.name
-  );
-
--- ---------- 3. 谓词级移除主表美股行（仅非六位数字；A 股不动） ----------
+-- ---------- 4. 谓词级移除主表美股行（仅非六位数字；A 股不动） ----------
 DELETE FROM kline_watchlist WHERE code !~ '^[0-9]{6}$';
 
 DELETE FROM kline_custom_sectors c
@@ -91,7 +94,7 @@ WHERE EXISTS (
   WHERE e !~ '^[0-9]{6}$'
 );
 
--- ---------- 4. 恢复基线六位数字 CHECK（动态定位 code 列代码格式 CHECK，多列 / 无关约束保留） ----------
+-- ---------- 5. 恢复基线六位数字 CHECK（动态定位 code 列代码格式 CHECK，多列 / 无关约束保留） ----------
 DO $$
 DECLARE
   cname text;

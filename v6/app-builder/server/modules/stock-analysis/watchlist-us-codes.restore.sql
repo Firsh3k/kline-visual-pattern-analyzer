@@ -2,8 +2,8 @@
 -- 仅在已重新部署放开双市场的代码路径后执行；由平台 migration 账号执行。可重复执行（幂等）。
 --
 -- 步骤：先对主表加 EXCLUSIVE 锁阻断并发写 → 重新放开双市场 CHECK →
---       只从「最新一轮回退快照」(MAX(run_id)) 回载美股自选行与混合板块；
---       快照里的 active / deleted 墓碑、deleted_at、rev、时间戳按快照值保留，
+--       从指定轮次（GUC fir48.restore_run_id）或「最新一轮回退快照」(MAX(run_id) WHERE kind='rollback')
+--       回载美股自选行与混合板块；快照里的 active / deleted 墓碑、deleted_at、rev、时间戳按快照值保留，
 --       不会把更早一轮的旧 active 状态复活。
 -- 墓碑记录本身随快照回载；若最新一轮快照里某美股已是 deleted，恢复后仍是 deleted。
 BEGIN;
@@ -38,15 +38,26 @@ ALTER TABLE kline_watchlist
   ADD CONSTRAINT kline_watchlist_code_check
   CHECK (code ~ '^[0-9]{6}$' OR code ~ '^[A-Z]{1,6}(\.[A-Z])?$');
 
--- ---------- 3. 只从最新一轮快照回载；已存在则不覆盖（重复执行 0 插入） ----------
+-- ---------- 3. 从指定轮次或最新一轮快照回载；已存在则不覆盖（重复执行 0 插入） ----------
+-- 可选 GUC：set fir48.restore_run_id = '2'; 显式指定要恢复的备份轮次；
+-- 未设置时回落 MAX(run_id) WHERE kind='rollback'（最新一轮回退快照）。
 DO $$
 DECLARE
   v_run_id bigint;
+  v_requested text;
 BEGIN
-  SELECT MAX(run_id) INTO v_run_id FROM fir48_backup_runs;
+  v_requested := NULLIF(current_setting('fir48.restore_run_id', true), '');
+  IF v_requested IS NOT NULL THEN
+    v_run_id := v_requested::bigint;
+  ELSE
+    SELECT MAX(run_id) INTO v_run_id FROM fir48_backup_runs WHERE kind = 'rollback';
+  END IF;
+
   IF v_run_id IS NULL THEN
+    RAISE NOTICE '无可恢复的备份轮次，跳过回载';
     RETURN;
   END IF;
+  RAISE NOTICE '恢复使用备份轮次 r%', v_run_id;
 
   -- 3a. 美股自选（含快照中的墓碑，state / deleted_at / rev 按快照值）。
   INSERT INTO kline_watchlist (code, state, added_at, deleted_at, updated_at, rev)

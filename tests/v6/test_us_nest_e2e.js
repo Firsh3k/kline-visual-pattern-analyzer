@@ -69,6 +69,13 @@ async function pollJob(port, id, ms = 60000) {
   throw new Error(`扫描任务 ${id} 超时未结束`);
 }
 const json = (r) => JSON.parse(r.body);
+// 成员与去重断言不依赖排列顺序：两侧排序后比较（验收重点是集合相等，不是顺序）
+const sorted = (arr) => [...(arr || [])].sort();
+const assertSetEqual = (actual, expected, msg) => {
+  assert.strictEqual(actual.length, expected.length, `${msg || '集合长度不符'}: ${JSON.stringify(actual)}`);
+  assert.deepStrictEqual(sorted(actual), sorted(expected), msg || '集合不相等');
+  assert.strictEqual(new Set(actual).size, actual.length, '存在重复项');
+};
 function nameOf(p, id) { const all = [...(p.x.PATTERNS || []), ...(p.x.BEAR_PATTERNS || [])]; const h = all.find(x => x.id === id); return h ? h.name : id; }
 
 (async () => {
@@ -178,15 +185,15 @@ function nameOf(p, id) { const all = [...(p.x.PATTERNS || []), ...(p.x.BEAR_PATT
       await req(port, 'POST', '/api/watchlist/BRK.B');
       await req(port, 'POST', '/api/watchlist/600519');
       const v = json(await get(port, '/api/watchlist'));
-      assert.deepStrictEqual(v.items, ['AAPL', 'BRK.B', '600519']);
+      assertSetEqual(v.items, ['AAPL', 'BRK.B', '600519'], '自选清单成员与去重');
     });
     await test('导入：NVDA 入库；ZZZZ 列入 skippedUnsupported，60051 列入 skipped；墓碑不复活', async () => {
       const r = await req(port, 'POST', '/api/watchlist/import', { codes: ['nvda', 'ZZZZ', '60051'], tombstones: [] });
       assert.ok([200, 201].includes(r.status), r.body);
       const v = json(r);
       assert.ok(v.items.includes('NVDA'));
-      assert.deepStrictEqual(v.skipped, ['ZZZZ', '60051']);
-      assert.deepStrictEqual(v.skippedUnsupported, ['ZZZZ']);
+      assertSetEqual(v.skipped, ['ZZZZ', '60051'], '导入跳过代码');
+      assertSetEqual(v.skippedUnsupported, ['ZZZZ'], '未支持清单');
       // 墓碑：删除 AAPL 后旧设备导入 'aapl' 不得复活
       await req(port, 'DELETE', '/api/watchlist/AAPL');
       const r2 = await req(port, 'POST', '/api/watchlist/import', { codes: ['aapl'], tombstones: [] });
@@ -201,7 +208,7 @@ function nameOf(p, id) { const all = [...(p.x.PATTERNS || []), ...(p.x.BEAR_PATT
       const view = json(await get(port, '/api/custom-sectors'));
       const sec = view.items.find(i => i.name === '混合');
       assert.ok(sec, '混合板块应在清单中');
-      assert.deepStrictEqual(sec.codes, ['600519', 'AAPL', 'BRK.B']);
+      assertSetEqual(sec.codes, ['600519', 'AAPL', 'BRK.B'], '混合板块成分');
       const u = await req(port, 'PUT', '/api/custom-sectors/%E6%9C%AA%E7%99%BB%E8%AE%B0', { codes: ['ZZZZ'] });
       assert.strictEqual(u.status, 400, u.body);
       assert.strictEqual(json(u).error, 'UNSUPPORTED_CODE');

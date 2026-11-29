@@ -3103,7 +3103,9 @@ function importConfigFromFile(event) {
       renderWatchlistTags();
       renderWatchlistTable();
       updateConfigSummary();
-      showSyncStatus(`✅ 导入完成：新增 ${r.added} 只，删除记录 ${r.deleted} 条${r.skipped && r.skipped.length ? `，跳过无效 ${r.skipped.length} 条` : ''}（已删除过的股票不会被重新加入）${cs ? `；自定义板块新增 ${cs.added} 个${cs.over_limit && cs.over_limit.length ? `，超过全站 50 个上限未加入 ${cs.over_limit.length} 个（${cs.over_limit.slice(0, 5).join('、')}）` : ''}` : ''}`, '#27ae60');
+      const csParts = cs ? _sectorImportNoticeParts(cs) : [];
+      const csText = cs ? `；自定义板块新增 ${cs.added} 个${csParts.length ? `，${csParts.join('；')}` : ''}` : '';
+      showSyncStatus(`✅ 导入完成：新增 ${r.added} 只，删除记录 ${r.deleted} 条${r.skipped && r.skipped.length ? `，跳过无效 ${r.skipped.length} 条` : ''}（已删除过的股票不会被重新加入）${csText}`, '#27ae60');
     } catch(err) {
       showSyncStatus('❌ 导入失败：' + (err.message || err), '#e74c3c');
     }
@@ -3636,24 +3638,44 @@ async function migrateLegacyCustomSectors() {
   return result;
 }
 
+/** 板块导入结果分类拼接：旧数据迁入与手动 JSON 导入共用同一套判断。返回中文片段数组（空数组表示无跳过项）。 */
+function _sectorImportNoticeParts(v) {
+  const parts = [];
+  if (!v) return parts;
+  if (Array.isArray(v.over_limit) && v.over_limit.length) {
+    parts.push(`超过全站 50 个上限未迁入 ${v.over_limit.length} 个：${v.over_limit.slice(0, 5).join('、')}${v.over_limit.length > 5 ? ' 等' : ''}`);
+  }
+  const sc = Array.isArray(v.skipped_codes) ? v.skipped_codes : [];
+  const byReason = { invalid: [], unsupported: [], limit: [] };
+  for (const x of sc) { if (byReason[x.reason]) byReason[x.reason].push(x.code); }
+  const head = (arr) => arr.slice(0, 5).join('、') + (arr.length > 5 ? ' 等' : '');
+  if (byReason.unsupported.length) parts.push(`未支持代码 ${head(byReason.unsupported)}`);
+  if (byReason.invalid.length) parts.push(`格式错误 ${head(byReason.invalid)}`);
+  if (byReason.limit.length) {
+    parts.push(`超出单板块 200 只上限未写入 ${byReason.limit.length} 只${byReason.limit.length <= 5 ? `（${byReason.limit.join('、')}）` : ''}`);
+  }
+  const ss = Array.isArray(v.skipped_sectors) ? v.skipped_sectors : [];
+  const bySectorReason = {};
+  for (const x of ss) { const label = (x && x.sector) || '(未命名)'; (bySectorReason[x.reason] = bySectorReason[x.reason] || []).push(label); }
+  const empty = bySectorReason.empty || [];
+  if (empty.length) parts.push(`无有效代码未迁入 ${empty.length} 个板块`);
+  const sectorLimit = bySectorReason.sector_limit || [];
+  if (sectorLimit.length) parts.push(`超过全站 50 个上限未迁入 ${sectorLimit.length} 个板块：${head(sectorLimit)}`);
+  const invalidName = bySectorReason.invalid_name || [];
+  if (invalidName.length) parts.push(`名称非法未迁入 ${invalidName.length} 个板块`);
+  const dup = bySectorReason.duplicate_name || [];
+  if (dup.length) parts.push(`本批重名跳过 ${dup.length} 个板块`);
+  const invalidTomb = bySectorReason.invalid_tombstone || [];
+  if (invalidTomb.length) parts.push(`无效删除记录 ${invalidTomb.length} 条`);
+  return parts;
+}
+
 async function refreshCustomSectors() {
   try {
     const migrated = await migrateLegacyCustomSectors();
     if (!migrated) await customSectorRequest('GET');
     if (migrated) {
-      const parts = [];
-      if (Array.isArray(migrated.over_limit) && migrated.over_limit.length) {
-        parts.push(`超过全站 50 个上限未迁入 ${migrated.over_limit.length} 个：${migrated.over_limit.slice(0, 5).join('、')}${migrated.over_limit.length > 5 ? ' 等' : ''}`);
-      }
-      const sc = Array.isArray(migrated.skipped_codes) ? migrated.skipped_codes : [];
-      const byReason = { invalid: [], unsupported: [], limit: [] };
-      for (const x of sc) { if (byReason[x.reason]) byReason[x.reason].push(x.code); }
-      if (byReason.unsupported.length) parts.push(`未支持代码 ${byReason.unsupported.slice(0, 5).join('、')}${byReason.unsupported.length > 5 ? ' 等' : ''}`);
-      if (byReason.invalid.length) parts.push(`格式错误 ${byReason.invalid.slice(0, 5).join('、')}${byReason.invalid.length > 5 ? ' 等' : ''}`);
-      if (byReason.limit.length) parts.push(`超出单板块 200 只上限未写入 ${byReason.limit.length} 只`);
-      const ss = Array.isArray(migrated.skipped_sectors) ? migrated.skipped_sectors : [];
-      const empty = ss.filter((x) => x.reason === 'empty').map((x) => x.sector);
-      if (empty.length) parts.push(`无有效代码未迁入 ${empty.length} 个板块`);
+      const parts = _sectorImportNoticeParts(migrated);
       customSectorState.notice = parts.length ? `本机旧数据迁入：${parts.join('；')}（本机旧数据未删除）` : null;
     }
   } catch (e) {

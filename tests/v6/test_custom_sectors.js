@@ -439,6 +439,47 @@ async function suite(label, makeStore) {
     assert.strictEqual(p.storage.kline_custom_sectors_v1, legacy);
   });
 
+  await test('R84-2：手动 JSON 导入展示分类跳过明细（unsupported / invalid / limit），不只报「导入完成」', async () => {
+    const sectorImport = {
+      items: [], tombstones: [], rev: 0, added: 2, over_limit: [],
+      skipped_codes: [
+        { sector: 'X', code: 'ZZZZ', reason: 'unsupported' },
+        { sector: 'X', code: 'BAD', reason: 'unsupported' },
+        { sector: 'X', code: '60051', reason: 'invalid' },
+        { sector: 'X', code: '600200', reason: 'limit' },
+      ],
+      skipped_sectors: [],
+    };
+    const calls = [];
+    const res = (s, b) => ({ ok: s < 400, status: s, json: async () => b, text: async () => JSON.stringify(b) });
+    const fetch = async (u, init = {}) => {
+      const method = init.method || 'GET';
+      const p = decodeURIComponent(u.replace(/^.*\/api/, ''));
+      calls.push(`${method} ${p}`);
+      if (p === '/watchlist/import' && method === 'POST') return res(201, { items: [], tombstones: [], rev: 0, added: 12, deleted: 0, skipped: [] });
+      if (p === '/custom-sectors/import' && method === 'POST') return res(201, sectorImport);
+      if (p === '/watchlist') return res(200, { items: [], tombstones: [], rev: 0 });
+      if (p === '/custom-sectors') return res(200, { items: [], tombstones: [], rev: 0 });
+      return res(404, { message: 'stub' });
+    };
+    const p = loadPage({ fetch, immediateTimers: true, exports: ['importConfigFromFile'] });
+    class FakeReader { readAsText(file) { setImmediate(() => this.onload({ target: { result: file.content } })); } }
+    p.sandbox.FileReader = FakeReader;
+    const config = {
+      watchlist: ['600519'], tombstones: [],
+      customSectors: { X: ['600519', 'ZZZZ', 'BAD', '60051', '600200'] },
+    };
+    p.x.importConfigFromFile({ target: { files: [{ content: JSON.stringify(config) }], value: '' } });
+    for (let i = 0; i < 10; i++) await tick();
+    const msg = p.sandbox.document.getElementById('syncStatus').textContent;
+    assert.ok(/导入完成：新增 12 只/.test(msg), msg);
+    assert.ok(/自定义板块新增 2 个/.test(msg), msg);
+    assert.ok(/未支持代码 ZZZZ、BAD/.test(msg), msg);
+    assert.ok(/格式错误 60051/.test(msg), msg);
+    assert.ok(/超出单板块 200 只上限未写入 1 只（600200）/.test(msg), msg);
+    assert.ok(calls.includes('POST /custom-sectors/import'), calls.join(','));
+  });
+
   await test('迟到的旧读取不覆盖已完成的更新（rev 不倒退）', async () => {
     const srv = server();
     const p = open(srv, { kline_custom_sectors_migrated_server_v1: 'x' });

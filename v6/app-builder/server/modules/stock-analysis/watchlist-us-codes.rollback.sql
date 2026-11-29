@@ -4,6 +4,8 @@
 -- 设计约束（R84-1，按轮次快照）：
 --   * 每一次回退生成一个新的备份轮次（fir48_backup_runs.run_id），本轮把当时的美股自选 /
 --     含美股成分的板块 / 对应墓碑整行落一份完整快照，不在历次备份之间去重；
+--   * 幂等复用：持锁状态下先算待备份条数；为 0 时不新建空轮——已有回退轮次则复用最近一轮，
+--     从未有过轮次也不建空轮（避免空的最新轮把 restore 覆盖成 0 条）；
 --   * 备份与谓词级删除在同一事务内，先对两张主表取 EXCLUSIVE 锁（允许读、阻断写），
 --     拿锁后再备份、再删除，锁持有到 COMMIT，避免写入落在「已备份未删除」窗口被静默抹掉；
 --   * 非破坏：不使用 TRUNCATE、不清空清单；A 股行一行不动；DELETE 全部带明确 WHERE 谓词；
@@ -58,7 +60,29 @@ LOCK TABLE kline_custom_sectors IN EXCLUSIVE MODE;
 DO $$
 DECLARE
   v_run_id bigint;
+  v_existing bigint;
+  v_pending bigint;
 BEGIN
+  -- 持锁状态下先算待备份条数：非六位数字自选行 + 含美股成分的板块行。
+  SELECT count(*) INTO v_pending FROM (
+    SELECT 1 FROM kline_watchlist w WHERE w.code !~ '^[0-9]{6}$'
+    UNION ALL
+    SELECT 1 FROM kline_custom_sectors c WHERE EXISTS (
+      SELECT 1 FROM json_array_elements_text(c.codes_json::json) e WHERE e !~ '^[0-9]{6}$'
+    )
+  ) t;
+
+  -- 幂等复用：无待备份数据时不新建空轮——已有回退轮次复用最近一轮，从未有过轮次也不建空轮。
+  IF v_pending = 0 THEN
+    SELECT MAX(run_id) INTO v_existing FROM fir48_backup_runs WHERE kind = 'rollback';
+    IF v_existing IS NOT NULL THEN
+      RAISE NOTICE '已回退：无待备份美股数据，复用最近备份轮次 r%（不新建空轮次）', v_existing;
+    ELSE
+      RAISE NOTICE '无待备份美股数据，且历史无备份轮次；未生成空轮次';
+    END IF;
+    RETURN;
+  END IF;
+
   INSERT INTO fir48_backup_runs (kind, snapshot_at, note)
   VALUES ('rollback', now(), 'FIR-48 回退前美股自选 / 混合板块 / 墓碑快照')
   RETURNING run_id INTO v_run_id;

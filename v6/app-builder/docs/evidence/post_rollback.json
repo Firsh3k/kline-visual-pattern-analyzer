@@ -1,0 +1,71 @@
+{
+  "snapshot": {
+    "watchlist": {
+      "rows": 10,
+      "active": 8,
+      "tombstones": 2,
+      "six_digit": 10,
+      "non_six": 0
+    },
+    "sectors": {
+      "rows": 3,
+      "active": 2,
+      "tombstones": 1
+    },
+    "watchlist_meta_rev": 6,
+    "sectors_meta_rev": 3,
+    "code_check": "CHECK ((code ~ '^[0-9]{6}$'::text))",
+    "watchlist_codes": [
+      "000001",
+      "000002",
+      "000651",
+      "002594",
+      "600000",
+      "600036",
+      "600519",
+      "600900",
+      "601318",
+      "601899"
+    ],
+    "sector_names": [
+      "旧科技观察",
+      "深市龙头",
+      "蓝筹白马"
+    ],
+    "fingerprint": "7134014c2c67bd9b038ae21bf397860c"
+  },
+  "backup": {
+    "runs": [
+      [
+        1,
+        "rollback",
+        "回退前美股自选 / 混合板块 / 墓碑快照（平台普通 SQL 版）"
+      ]
+    ],
+    "watchlist": [
+      [
+        1,
+        "us",
+        "AAPL",
+        "active",
+        7
+      ],
+      [
+        1,
+        "us",
+        "BRK.B",
+        "active",
+        7
+      ]
+    ],
+    "sectors": [
+      [
+        1,
+        "us",
+        "美股混合观察",
+        "active",
+        4
+      ]
+    ]
+  }
+}

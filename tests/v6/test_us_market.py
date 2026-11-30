@@ -42,6 +42,17 @@ class TestMarket:
         assert M.eastmoney_secid("NVDA") == "105.NVDA"
         assert M.eastmoney_secid("KO") == "106.KO"
 
+    def test_eastmoney_secid_class_share_alias(self):
+        # FIR-49：BRK.B 在东财 secid 里用下划线 BRK_B；内部 / 存储代码仍是 BRK.B
+        assert M.eastmoney_secid("BRK.B") == "106.BRK_B"
+        assert M.to_internal_symbol("BRK.B") == "usBRK.B"
+
+    def test_eastmoney_secid_unlisted_dotted_ticker_fail_closed(self, monkeypatch):
+        # 已登记交易所但带点 class share 未进别名白名单 → fail-closed，不批量点划线替换
+        monkeypatch.setitem(M.US_EXCHANGE_MAP, "BF.B", M._EM_NYSE)
+        with pytest.raises(M.UnknownCodeError, match="未登记东财 secid 别名"):
+            M.eastmoney_secid("BF.B")
+
     def test_to_internal_symbol(self):
         assert M.to_internal_symbol("600519") == "sh600519"
         assert M.to_internal_symbol("002436") == "sz002436"
@@ -414,6 +425,21 @@ class TestEastMoneyProvider:
         assert (b.open, b.close, b.high, b.low, b.volume) == (346.0, 349.0, 352.0, 344.0, 60000000.0)
         import hashlib
         assert b.provenance.raw_payload_hash == hashlib.sha256(self.PAYLOAD.encode()).hexdigest()
+
+    def test_class_share_secid_alias_request_only(self, monkeypatch):
+        # FIR-49：请求 URL 用 106.BRK_B；内部 symbol 仍是 usBRK.B，不下划线
+        from core import AdjustmentType
+        seen = []
+
+        def handler(url, timeout=20):
+            seen.append(url)
+            return self.PAYLOAD
+
+        p = self._provider(monkeypatch, handler)
+        series = p.fetch_klines("usBRK.B", adjustment=AdjustmentType.FORWARD)
+        assert "secid=106.BRK_B" in seen[0]
+        assert "secid=106.BRK.B" not in seen[0]
+        assert series.symbol == "usBRK.B"
 
     def test_subdomain_rotation(self, monkeypatch):
         from core import AdjustmentType

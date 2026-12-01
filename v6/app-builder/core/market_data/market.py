@@ -71,6 +71,18 @@ US_EXCHANGE_MAP: dict[str, str] = {
     "ORCL": _EM_NYSE,
 }
 
+# 东财 secid 别名白名单（FIR-49）：少数 class share（带点 ticker）在东财 secid 里用下划线
+# 而非点号，例如 BRK.B 的东财 secid 为 106.BRK_B。
+# 口径：
+#   * 别名只作用于东财请求 URL 里的 secid；UI / API / 存储层代码仍是原始 ticker（BRK.B），
+#     库里与接口出参绝不允许出现 BRK_B 记录；
+#   * 必须逐个实测后显式登记，**禁止**对所有带点代码批量做 "."→"_" 替换——多数带点代码
+#     不是 class share，批量替换会把正常 secid 改错；
+#   * 未命中别名的带点代码维持 fail-closed，并给出清晰提示，不静默。
+_EM_SECID_ALIAS: dict[str, str] = {
+    "BRK.B": "BRK_B",
+}
+
 
 class UnknownCodeError(ValueError):
     """代码无法识别市场 / 美股标的未登记交易所时抛出（fail-closed）。"""
@@ -117,14 +129,26 @@ def normalize_code(code: str) -> tuple[str, str]:
 
 
 def eastmoney_secid(ticker: str) -> str:
-    """美股 ticker → 东财 secid（"105.AAPL" / "106.KO"）。未登记交易所 fail-closed。"""
+    """美股 ticker → 东财 secid（"105.AAPL" / "106.KO" / "106.BRK_B"）。
+
+    未登记交易所、或带点 class share 未登记 secid 别名时 fail-closed，不静默猜测。
+    别名仅用于东财请求 secid，不改动内部 symbol / 存储代码。
+    """
     t = normalize_us_ticker(ticker)
     prefix = US_EXCHANGE_MAP.get(t)
     if prefix is None:
         raise UnknownCodeError(
             f"美股标的 {t} 未登记交易所归属，拒绝猜测 secid；"
             f"请在 core.market_data.market.US_EXCHANGE_MAP 补充 105(纳斯达克)/106(纽交所)")
-    return f"{prefix}.{t}"
+    secid_symbol = _EM_SECID_ALIAS.get(t)
+    if secid_symbol is None:
+        if "." in t:
+            raise UnknownCodeError(
+                f"美股标的 {t} 为带点 class share，未登记东财 secid 别名；"
+                f"禁止批量将 '.' 替换为 '_'，请在 core.market_data.market._EM_SECID_ALIAS "
+                f"实测后补充映射")
+        secid_symbol = t
+    return f"{prefix}.{secid_symbol}"
 
 
 def to_internal_symbol(code: str) -> str:

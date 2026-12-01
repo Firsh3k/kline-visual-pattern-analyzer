@@ -1,0 +1,316 @@
+{
+  "generated_at": "2026-12-01T15:24:18.482250+00:00",
+  "pg_version": "PostgreSQL 16.2 on x86_64-pc-linux-gnu, compiled by gcc (GCC) 10.2.1 20210130 (Red Hat 10.2.1-11), 64-bit",
+  "checks": [
+    {
+      "id": "B1",
+      "desc": "基线 10 行自选（8 active + 2 墓碑）、3 板块",
+      "pass": true,
+      "detail": {
+        "watchlist": {
+          "rows": 10,
+          "active": 8,
+          "tombstones": 2,
+          "six_digit": 10,
+          "non_six": 0
+        },
+        "sectors": {
+          "rows": 3,
+          "active": 2,
+          "tombstones": 1
+        }
+      }
+    },
+    {
+      "id": "B2",
+      "desc": "基线 CHECK 为仅六位数字",
+      "pass": true,
+      "detail": {
+        "code_check": "CHECK ((code ~ '^[0-9]{6}$'::text))"
+      }
+    },
+    {
+      "id": "U1",
+      "desc": "应用账号写入 AAPL / BRK.B / 混合板块成功",
+      "pass": true,
+      "detail": {
+        "watchlist_codes": [
+          "000001",
+          "000002",
+          "000651",
+          "002594",
+          "600000",
+          "600036",
+          "600519",
+          "600900",
+          "601318",
+          "601899",
+          "AAPL",
+          "BRK.B"
+        ],
+        "sector_names": [
+          "旧科技观察",
+          "深市龙头",
+          "美股混合观察",
+          "蓝筹白马"
+        ]
+      }
+    },
+    {
+      "id": "U2",
+      "desc": "迁移后 12 行自选（10 active + 2 墓碑）、4 板块",
+      "pass": true,
+      "detail": {
+        "watchlist": {
+          "rows": 12,
+          "active": 10,
+          "tombstones": 2,
+          "six_digit": 10,
+          "non_six": 2
+        },
+        "sectors": {
+          "rows": 4,
+          "active": 3,
+          "tombstones": 1
+        }
+      }
+    },
+    {
+      "id": "R1",
+      "desc": "谓词删除生效：美股移除、A 股与 A 股墓碑保留",
+      "pass": true,
+      "detail": {
+        "watchlist": {
+          "rows": 10,
+          "active": 8,
+          "tombstones": 2,
+          "six_digit": 10,
+          "non_six": 0
+        },
+        "codes": [
+          "000001",
+          "000002",
+          "000651",
+          "002594",
+          "600000",
+          "600036",
+          "600519",
+          "600900",
+          "601318",
+          "601899"
+        ]
+      }
+    },
+    {
+      "id": "R2",
+      "desc": "混合板块移出主表但备份未丢",
+      "pass": true,
+      "detail": {
+        "sector_names": [
+          "旧科技观察",
+          "深市龙头",
+          "蓝筹白马"
+        ],
+        "backup_sectors": [
+          [
+            1,
+            "us",
+            "美股混合观察",
+            "active",
+            4
+          ]
+        ]
+      }
+    },
+    {
+      "id": "R3",
+      "desc": "备份表有行：2 条美股自选 + 1 条混合板块，单一轮次",
+      "pass": true,
+      "detail": {
+        "backup": {
+          "runs": [
+            [
+              1,
+              "rollback",
+              "回退前美股自选 / 混合板块 / 墓碑快照（平台普通 SQL 版）"
+            ]
+          ],
+          "watchlist": [
+            [
+              1,
+              "us",
+              "AAPL",
+              "active",
+              7
+            ],
+            [
+              1,
+              "us",
+              "BRK.B",
+              "active",
+              7
+            ]
+          ],
+          "sectors": [
+            [
+              1,
+              "us",
+              "美股混合观察",
+              "active",
+              4
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "id": "R4",
+      "desc": "六位数字 CHECK 恢复",
+      "pass": true,
+      "detail": {
+        "code_check": "CHECK ((code ~ '^[0-9]{6}$'::text))"
+      }
+    },
+    {
+      "id": "R5",
+      "desc": "rev 单调不回退：A 股 rev 与基线一致、meta rev 不变",
+      "pass": true,
+      "detail": {
+        "meta": [
+          6,
+          3
+        ]
+      }
+    },
+    {
+      "id": "R6",
+      "desc": "无 TRUNCATE：A 股行 added_at/rev 指纹与基线一致",
+      "pass": true,
+      "detail": {
+        "fp_base": "7134014c2c67bd9b038ae21bf397860c",
+        "fp_after_rollback": "7134014c2c67bd9b038ae21bf397860c"
+      }
+    },
+    {
+      "id": "P1",
+      "desc": "旧行为恢复：双市场 CHECK 重新放开",
+      "pass": true,
+      "detail": {
+        "code_check": "CHECK (((code ~ '^[0-9]{6}$'::text) OR (code ~ '^[A-Z]{1,6}(\\.[A-Z])?$'::text)))"
+      }
+    },
+    {
+      "id": "P2",
+      "desc": "备份可查：回载来源最新一轮快照仍在",
+      "pass": true,
+      "detail": {
+        "backup": {
+          "runs": [
+            [
+              1,
+              "rollback",
+              "回退前美股自选 / 混合板块 / 墓碑快照（平台普通 SQL 版）"
+            ]
+          ],
+          "watchlist": [
+            [
+              1,
+              "us",
+              "AAPL",
+              "active",
+              7
+            ],
+            [
+              1,
+              "us",
+              "BRK.B",
+              "active",
+              7
+            ]
+          ],
+          "sectors": [
+            [
+              1,
+              "us",
+              "美股混合观察",
+              "active",
+              4
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "id": "P3",
+      "desc": "混合板块未丢：AAPL/BRK.B/混合板块回载",
+      "pass": true,
+      "detail": {
+        "codes": [
+          "000001",
+          "000002",
+          "000651",
+          "002594",
+          "600000",
+          "600036",
+          "600519",
+          "600900",
+          "601318",
+          "601899",
+          "AAPL",
+          "BRK.B"
+        ],
+        "sector_names": [
+          "旧科技观察",
+          "深市龙头",
+          "美股混合观察",
+          "蓝筹白马"
+        ]
+      }
+    },
+    {
+      "id": "P4",
+      "desc": "恢复后行数回到回退前 12 / 4",
+      "pass": true,
+      "detail": {
+        "watchlist": {
+          "rows": 12,
+          "active": 10,
+          "tombstones": 2,
+          "six_digit": 10,
+          "non_six": 2
+        },
+        "sectors": {
+          "rows": 4,
+          "active": 3,
+          "tombstones": 1
+        }
+      }
+    },
+    {
+      "id": "P5",
+      "desc": "恢复脚本幂等：二次执行 0 新插入",
+      "pass": true,
+      "detail": {
+        "before": [
+          12,
+          4
+        ],
+        "after": [
+          12,
+          4
+        ]
+      }
+    },
+    {
+      "id": "F1",
+      "desc": "失败语句导致整事务回滚（零副作用）",
+      "pass": true,
+      "detail": {
+        "error": "UndefinedColumn: column \"no_such_column\" does not exist\nLINE 136: DELETE FROM kline_watchlist WHERE no_such_column = 1;\n                                            ^",
+        "backup_unchanged": true
+      }
+    }
+  ],
+  "passed": 16,
+  "total": 16
+}

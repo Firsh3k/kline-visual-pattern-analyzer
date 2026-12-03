@@ -10,14 +10,17 @@ API:
 口径（MVP，严格限定）：
   - **拆股前复权**：原始行情中的拆股跳空由本模块识别后做前复权——以最新价为基准，
     历史价格除以累计拆股倍数，成交量乘以倍数；**分红不做任何调整**。
-  - 识别规则（价格为主判据，成交量仅作软佐证）：
-      * 相邻两日收盘价比值 ``r = c[t] / c[t-1]``，在 ``n ∈ {2,3,4,5,7,10,15,20,25,30}``
-        中取对数空间最近者；价格相对偏差 ≤ :data:`PRICE_TOLERANCE`（6%）判定为拆股；
-      * 成交量比值 ``v[t]/v[t-1]`` 仅记录为佐证（≥ :data:`VOLUME_CORROBORATION` 视为佐证成立），
-        **不是硬门槛**（NVDA 2021-07-20 4:1 量比仅 2.32，收紧量容差会漏判）；
+  - 识别规则（三道护栏，缺一不可）：
+      * **价格主判据**：相邻两日收盘价比值 ``r = c[t] / c[t-1]``，在
+        ``n ∈ {2,3,4,5,7,10,15,20,25,30}`` 中取对数空间最近者；相对偏差 ≤
+        :data:`PRICE_TOLERANCE`（6%）；
+      * **OHLC 同比例**：|收盘比 − 开盘比| ≤ :data:`OHLC_SPREAD_TOLERANCE`（0.03 绝对比值差），
+        杀掉开收比值离散的纯暴跌日；
+      * **量能在场**：量比 ≥ :data:`SPLIT_MIN_VOLUME_RATIO`（1.15）才确认；缩量的精确 1/n
+        属旧数据单位断点，不调整、留 WARN；
       * 同一日期只判定一处拆股；多 n 命中时取偏差最小者；
-      * 疑似拆股但 n 未命中的大跳空（单日跌幅 >60% 且量比 >1.3）记 WARN 级日志，
-        标注日期与比值，交人工复核，不强行套用倍数。
+      * 未确认 / 未命中的疑似跳空（OHLC 离散、缩量断点、集合外倍数）均记 WARN，
+        四价比值与量比留痕，交人工复核，不强行套用倍数。
   - 处理顺序：**先全历史识别 + 复权，再切尾部 :data:`TAIL_BARS` 根**；
     交易日历 / 提前收盘 / 美东日期校验沿用 :mod:`core.market_data.us_calendar`，不另造日历。
   - 失败（网络 / 空数组 / 字段缺失 / 非数值 / 解析失败）一律抛 :class:`MarketDataError`，
@@ -58,10 +61,19 @@ SPLIT_RATIOS: tuple[int, ...] = (2, 3, 4, 5, 7, 10, 15, 20, 25, 30)
 #: 实测 AAPL 1987-06-16 r=0.5287 距 1/2 偏差 5.74%，6% 容差方可覆盖；其余已测断点 ≤3.5%。
 PRICE_TOLERANCE = 0.06
 
-#: 成交量佐证下限（软门槛，不参与判定通过与否，仅记录 / 标记佐证成立）。
-VOLUME_CORROBORATION = 1.3
+#: OHLC 同比例校验上限：|收盘比 − 开盘比| ≤ 0.03（绝对比值差）。拆股当日开/收应同比例下落；
+#: 纯暴跌日开盘与收盘比值离散（实测 2000-09-29 差 0.0904）应被拒；
+#: 真实拆股开收比值差均 ≤0.014（NVDA 2021 为 0.0136）。
+OHLC_SPREAD_TOLERANCE = 0.03
 
-#: 未命中 n 的大跳空 WARN 阈值：单日收盘跌幅 >60%（r < 0.40）且量比 >1.3。
+#: 量能确认门槛（硬）：量比 ≥ 1.15 才确认拆股。精确 1/n 但缩量（如 2001-01-02 量比 0.72）
+#: 属旧数据单位断点，不调整、留 WARN。1987 量比 1.32、NVDA 2021 量比 2.32 均过线。
+SPLIT_MIN_VOLUME_RATIO = 1.15
+
+#: 未命中 n 的大跳空 WARN 辅助量比门槛：单日收盘跌幅 >60%（r < 0.40）且量比 >1.3。
+WARN_VOLUME_RATIO = 1.3
+
+#: 未命中 n 的大跳空 WARN 阈值：单日收盘跌幅 >60%（r < 0.40）。
 WARN_DROP_RATIO = 0.40
 
 #: 参与分析的尾部根数（与 Core WINDOW 一致）。
@@ -83,6 +95,7 @@ class SplitEvent:
     prev_close: float
     close: float
     price_ratio: float
+    open_ratio: Optional[float]
     volume_ratio: Optional[float]
     n: int
     price_deviation: float
@@ -94,6 +107,8 @@ class SplitEvent:
             "prev_close": round(self.prev_close, 4),
             "close": round(self.close, 4),
             "price_ratio": round(self.price_ratio, 6),
+            "open_ratio": (round(self.open_ratio, 6)
+                           if self.open_ratio is not None else None),
             "volume_ratio": (round(self.volume_ratio, 4)
                               if self.volume_ratio is not None else None),
             "n": self.n,
@@ -109,15 +124,53 @@ def _ratio_deviation(r: float, n: int) -> float:
     return abs(r / target - 1.0)
 
 
+def _safe_ratio(cur: Optional[float], prev: Optional[float]) -> Optional[float]:
+    if cur is None or prev is None or prev <= 0:
+        return None
+    return cur / prev
+
+
+def _warning(prev: Dict[str, Any], cur: Dict[str, Any],
+             r_o: Optional[float], r_h: Optional[float], r_l: Optional[float],
+             r_c: float, vr: Optional[float], best_n: int, dev: float,
+             reason: str) -> Dict[str, Any]:
+    return {
+        "date": cur["date"],
+        "prev_open": round(prev.get("open") or 0.0, 4),
+        "prev_high": round(prev.get("high") or 0.0, 4),
+        "prev_low": round(prev.get("low") or 0.0, 4),
+        "prev_close": round(prev["close"], 4),
+        "open": round(cur.get("open") or 0.0, 4),
+        "high": round(cur.get("high") or 0.0, 4),
+        "low": round(cur.get("low") or 0.0, 4),
+        "close": round(cur["close"], 4),
+        "open_ratio": round(r_o, 6) if r_o is not None else None,
+        "high_ratio": round(r_h, 6) if r_h is not None else None,
+        "low_ratio": round(r_l, 6) if r_l is not None else None,
+        "price_ratio": round(r_c, 6),
+        "volume_ratio": round(vr, 4) if vr is not None else None,
+        "candidate_n": best_n,
+        "price_deviation": round(dev, 6),
+        "reason": reason,
+    }
+
+
 def detect_splits(rows: List[Dict[str, Any]]) -> tuple[List[SplitEvent], List[Dict[str, Any]]]:
     """在（已升序、去重的）原始 OHLCV 序列上识别拆股大跳空。
 
+    三道护栏（缺一不可，按顺序判定）：
+      1. **价格主判据**：收盘比 ``r_c`` 与 1/n 相对偏差 ≤ :data:`PRICE_TOLERANCE`；
+      2. **OHLC 同比例**：|收盘比 / 开盘比 − 1| ≤ :data:`OHLC_SPREAD_TOLERANCE`，
+         杀掉开收比值离散的纯暴跌日；
+      3. **量能在场**：量比 ≥ :data:`SPLIT_MIN_VOLUME_RATIO` 才确认；缩量的精确 1/n
+         属旧数据单位断点，不调整、留 ``low_volume_unconfirmed`` WARN。
+
     Args:
-        rows: 每行含 ``date / close / volume``；``close``、``volume`` 为 float。
+        rows: 每行含 ``date / open / high / low / close / volume``，数值为 float。
 
     Returns:
-        ``(events, warnings)``：``events`` 为命中的 :class:`SplitEvent`（按日期升序）；
-        ``warnings`` 为未命中 n 的疑似大跳空（WARN 边界，不调整）。
+        ``(events, warnings)``：``events`` 为确认拆股；``warnings`` 为未确认 / 未命中
+        的疑似跳空（均不调整，四价比值留痕供人工复核）。
     """
     events: List[SplitEvent] = []
     warnings: List[Dict[str, Any]] = []
@@ -127,31 +180,41 @@ def detect_splits(rows: List[Dict[str, Any]]) -> tuple[List[SplitEvent], List[Di
         pc, cc = prev["close"], cur["close"]
         if pc is None or pc <= 0 or cc is None or cc <= 0:
             continue
-        r = cc / pc
+        r_c = cc / pc
+        r_o = _safe_ratio(cur.get("open"), prev.get("open"))
+        r_h = _safe_ratio(cur.get("high"), prev.get("high"))
+        r_l = _safe_ratio(cur.get("low"), prev.get("low"))
         pv, cv = prev["volume"], cur["volume"]
         vr: Optional[float] = (cv / pv) if (pv is not None and pv > 0 and cv is not None) else None
 
         # 多 n 命中：对数空间取最近者（等价于相对偏差最小者）。
-        best_n = min(SPLIT_RATIOS, key=lambda n: abs(math.log(r * n)))
-        dev = _ratio_deviation(r, best_n)
-        vol_ok = vr is not None and vr >= VOLUME_CORROBORATION
+        best_n = min(SPLIT_RATIOS, key=lambda n: abs(math.log(r_c * n)))
+        dev = _ratio_deviation(r_c, best_n)
+
+        ohlc_ok = True
+        if r_o is not None:
+            ohlc_ok = abs(r_c - r_o) <= OHLC_SPREAD_TOLERANCE
+        vol_ok = vr is not None and vr >= SPLIT_MIN_VOLUME_RATIO
 
         if dev <= PRICE_TOLERANCE:
-            events.append(SplitEvent(
-                date=cur["date"], prev_close=pc, close=cc,
-                price_ratio=r, volume_ratio=vr, n=best_n,
-                price_deviation=dev, volume_corroborated=bool(vol_ok),
-            ))
-        elif r < WARN_DROP_RATIO and vr is not None and vr > VOLUME_CORROBORATION:
+            if not ohlc_ok:
+                # 开盘 / 收盘比值离散：暴跌而非拆股（实测 2000-09-29）。
+                warnings.append(_warning(prev, cur, r_o, r_h, r_l, r_c, vr,
+                                         best_n, dev, "ohlc_proportionality_failed"))
+            elif not vol_ok:
+                # 价格命中但缩量：旧数据单位断点，不调整（实测 2001-01-02）。
+                warnings.append(_warning(prev, cur, r_o, r_h, r_l, r_c, vr,
+                                         best_n, dev, "low_volume_unconfirmed"))
+            else:
+                events.append(SplitEvent(
+                    date=cur["date"], prev_close=pc, close=cc,
+                    price_ratio=r_c, open_ratio=r_o, volume_ratio=vr, n=best_n,
+                    price_deviation=dev, volume_corroborated=bool(vol_ok),
+                ))
+        elif r_c < WARN_DROP_RATIO and vr is not None and vr > WARN_VOLUME_RATIO:
             # 大跳空但倍数不在已登记集合内（如 BRK.B 2010-01-21 50:1）：WARN 留痕，不强行调整。
-            warnings.append({
-                "date": cur["date"],
-                "prev_close": round(pc, 4),
-                "close": round(cc, 4),
-                "price_ratio": round(r, 6),
-                "volume_ratio": round(vr, 4),
-                "reason": "large_drop_unmatched_split_ratio",
-            })
+            warnings.append(_warning(prev, cur, r_o, r_h, r_l, r_c, vr,
+                                     best_n, dev, "large_drop_unmatched_split_ratio"))
 
     return events, warnings
 
@@ -317,7 +380,9 @@ class SinaUSDataProvider(DataProvider):
         # 1) 全历史识别拆股 / 未命中大跳空；2) 全历史前复权；
         # 3) 日期过滤（回测 as_of）；4) 再切尾部 250 根。
         rows_for_detect = [
-            {"date": b.date, "close": b.close, "volume": b.volume} for b in bars
+            {"date": b.date, "open": b.open, "high": b.high, "low": b.low,
+             "close": b.close, "volume": b.volume}
+            for b in bars
         ]
         events, warnings = detect_splits(rows_for_detect)
         for ev in events:
@@ -331,10 +396,11 @@ class SinaUSDataProvider(DataProvider):
             )
         for warn in warnings:
             logger.warning(
-                "sina-us unmatched large gap %s %s: close %.2f->%.2f ratio=%.4f "
-                "vol_ratio=%.2f — 倍数不在已登记集合，未做调整，请人工复核",
-                symbol, warn["date"], warn["prev_close"], warn["close"],
-                warn["price_ratio"], warn["volume_ratio"],
+                "sina-us unresolved split %s %s: reason=%s close %.2f->%.2f "
+                "ratio=%.4f vol_ratio=%s — 未做调整，请人工复核",
+                symbol, warn["date"], warn["reason"],
+                warn["prev_close"], warn["close"], warn["price_ratio"],
+                (f"{warn['volume_ratio']:.2f}" if warn["volume_ratio"] is not None else "n/a"),
             )
 
         adjusted_bars = apply_split_forward_adjustment(bars, events)

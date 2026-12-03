@@ -3,10 +3,11 @@
 
 覆盖：
   - 解析：正常记录 / 空数组（BRK_B 同款 []）/ 字段缺失 / 非数值 / 乱序与重复日期；
-  - 拆股识别：n 判定、价格主判据容差边界、成交量软佐证（不是硬门槛）、多 n  tie-break、
-    未命中大跳空 WARN 边界（BRK.B 2010-01-21 50:1 已知边界固化）；
+  - 拆股识别三道护栏：价格主判据（6%）、OHLC 同比例（3%）、量能在场（≥1.15）；
+    多 n tie-break；未命中大跳空 WARN 边界（BRK.B 2010-01-21 50:1 已知边界固化）；
   - 前复权：单起 / 多起拆股累计倍数，历史价除以倍数、量乘以倍数，最新价不变；
   - 全历史回归：AAPL 三处 + NVDA 两处实测断点，调整后日环比 |Δ| 落在容差内；
+    两处误判（2000-09-29 OHLC 离散暴跌、2001-01-02 缩量单位断点）进 WARN 不调整；
   - 执行器路由：默认 sina，US_MARKET_PROVIDER=eastmoney 保留，非法值 fail-closed。
 
 真实新浪网络取数属外部依赖，不在此硬闸门内（见文件末尾的 skip 守卫）。
@@ -32,8 +33,19 @@ def _record(day, o, h, l, c, v, a="0"):
 
 
 def _bars_from_rows(rows):
-    """把纯 dict 行转成 detect_splits 可消费的形态。"""
-    return [{"date": r["date"], "close": r["close"], "volume": r["volume"]} for r in rows]
+    """把纯 dict 行转成 detect_splits 可消费的形态；缺省 OHLC 取收盘价。"""
+    out = []
+    for r in rows:
+        close = r["close"]
+        out.append({
+            "date": r["date"],
+            "open": r.get("open", close),
+            "high": r.get("high", r.get("open", close)),
+            "low": r.get("low", close),
+            "close": close,
+            "volume": r["volume"],
+        })
+    return out
 
 
 # ---------------------------------------------------------------- 识别规则
@@ -44,11 +56,13 @@ class TestDetectSplits:
         events, warns = SU.detect_splits(rows)
         assert events == [] and warns == []
 
-    def test_4to1_nvda_style_price_primary_volume_soft(self):
-        # NVDA 2021-07-20 实测：r=0.2478，量比 2.32（偏离 n=4 达 42%，量不能做硬门槛）
+    def test_4to1_nvda_style_passes_volume_gate(self):
+        # NVDA 2021-07-20 实测：r=0.2478，量比 2.32 ≥ 1.15 量能门槛，确认拆股。
         rows = [
-            {"date": "2021-07-19", "close": 751.19, "volume": 18_726_469},
-            {"date": "2021-07-20", "close": 186.12, "volume": 43_468_654},
+            {"date": "2021-07-19", "open": 716.61, "high": 761.68, "low": 714.62,
+             "close": 751.19, "volume": 18_726_469},
+            {"date": "2021-07-20", "open": 187.30, "high": 188.38, "low": 181.64,
+             "close": 186.12, "volume": 43_468_654},
         ]
         events, warns = SU.detect_splits(rows)
         assert len(events) == 1
@@ -56,19 +70,51 @@ class TestDetectSplits:
         assert ev.n == 4
         assert abs(ev.price_ratio - 0.2478) < 1e-4
         assert abs(ev.volume_ratio - 2.3212) < 1e-3
-        assert ev.volume_corroborated is True  # 2.32 ≥ 1.3
+        assert ev.volume_corroborated is True  # 2.32 ≥ 1.15
         assert warns == []
 
-    def test_volume_below_threshold_still_detected_by_price(self):
-        # 价格精确 1/2，量比 0.72（缩量）：价格主判据命中，佐证标记 False，不得漏判
+    def test_exact_half_but_low_volume_warns_without_adjustment(self):
+        # 2001-01-02 实测：比值精确 0.5、OHLC 同比例，但量比 0.72 < 1.15：
+        # 旧数据 2 倍单位断点，不识别、不调整，进 low_volume_unconfirmed WARN。
         rows = [
-            {"date": "2001-01-01", "close": 14.88, "volume": 10_000_000},
-            {"date": "2001-01-02", "close": 7.44, "volume": 7_200_000},
+            {"date": "2001-01-01", "open": 14.69, "high": 15.00, "low": 14.50,
+             "close": 14.88, "volume": 10_000_000},
+            {"date": "2001-01-02", "open": 7.44, "high": 7.62, "low": 7.28,
+             "close": 7.44, "volume": 7_200_000},
         ]
-        events, _ = SU.detect_splits(rows)
-        assert len(events) == 1
-        assert events[0].n == 2
-        assert events[0].volume_corroborated is False
+        events, warns = SU.detect_splits(rows)
+        assert events == []
+        assert len(warns) == 1
+        w = warns[0]
+        assert w["date"] == "2001-01-02"
+        assert w["reason"] == "low_volume_unconfirmed"
+        assert w["candidate_n"] == 2
+        assert abs(w["price_ratio"] - 0.5) < 1e-4
+        assert abs(w["open_ratio"] - 0.5065) < 1e-3
+        assert abs(w["high_ratio"] - 0.5080) < 1e-3
+        assert abs(w["low_ratio"] - 0.5021) < 1e-3
+        assert abs(w["volume_ratio"] - 0.72) < 1e-3
+
+    def test_crash_day_open_close_divergence_warns_without_adjustment(self):
+        # 2000-09-29 实测：开盘只跌 43%、收盘跌 52%，OHLC 比值离散 15.8%（>3%）：
+        # 纯暴跌，不识别、不调整，进 ohlc_proportionality_failed WARN。
+        rows = [
+            {"date": "2000-09-28", "open": 49.31, "high": 53.81, "low": 48.13,
+             "close": 53.50, "volume": 10_000_000},
+            {"date": "2000-09-29", "open": 28.19, "high": 29.00, "low": 25.37,
+             "close": 25.75, "volume": 75_800_000},
+        ]
+        events, warns = SU.detect_splits(rows)
+        assert events == []
+        assert len(warns) == 1
+        w = warns[0]
+        assert w["date"] == "2000-09-29"
+        assert w["reason"] == "ohlc_proportionality_failed"
+        assert abs(w["open_ratio"] - 0.5717) < 1e-3
+        assert abs(w["high_ratio"] - 0.5389) < 1e-3
+        assert abs(w["low_ratio"] - 0.5271) < 1e-3
+        assert abs(w["price_ratio"] - 0.4813) < 1e-3
+        assert abs(w["volume_ratio"] - 7.58) < 1e-2
 
     @pytest.mark.parametrize("prev,cur,n,vr", [
         (645.57, 93.70, 7, 6.01),    # AAPL 2014-06-09 7:1
@@ -436,7 +482,31 @@ class TestSinaUSLiveSmoke:
         assert series.source == SU.DataSourceType.SINA
         assert series.adjustment_label == "split_only"
 
+    def test_aapl_events_exactly_three_false_positives_warned(self):
+        # 全历史回归：AAPL 仅 1987 / 2014 / 2020 三起真拆股；两处误判进 WARN。
+        series = SU.SinaUSDataProvider().fetch_klines("usAAPL")
+        dates = [e["date"] for e in series.split_events]
+        assert dates == ["1987-06-16", "2014-06-09", "2020-08-31"]
+        warn_by_date = {w["date"]: w for w in series.unresolved_split_warnings}
+        assert "2000-09-29" in warn_by_date
+        assert warn_by_date["2000-09-29"]["reason"] == "ohlc_proportionality_failed"
+        assert "2001-01-02" in warn_by_date
+        assert warn_by_date["2001-01-02"]["reason"] == "low_volume_unconfirmed"
+        for warn in warn_by_date.values():
+            assert warn["price_ratio"] is not None
+            assert warn["open_ratio"] is not None
+            assert warn["high_ratio"] is not None
+            assert warn["low_ratio"] is not None
+
+    def test_nvda_two_events_live(self):
+        series = SU.SinaUSDataProvider().fetch_klines("usNVDA")
+        dates = [e["date"] for e in series.split_events]
+        assert dates == ["2021-07-20", "2024-06-10"]
+
     def test_brk_dot_b_live(self):
         series = SU.SinaUSDataProvider().fetch_klines("usBRK.B")
         assert len(series.bars) == 250
         assert series.symbol == "usBRK.B"
+        assert series.split_events == []
+        reasons = [w["reason"] for w in series.unresolved_split_warnings]
+        assert reasons == ["large_drop_unmatched_split_ratio"]

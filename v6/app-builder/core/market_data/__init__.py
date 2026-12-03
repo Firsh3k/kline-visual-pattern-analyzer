@@ -5,6 +5,7 @@ core.market_data — FIR-23 市场数据契约实现
 """
 
 from .sina_provider import SinaDataProvider
+from .sina_us import SinaUSDataProvider
 from .tencent_provider import TencentDataProvider
 from .eastmoney_provider import EastMoneyDataProvider
 from .multi_source import MultiSourceDataProvider
@@ -31,6 +32,7 @@ from .policy import UseCase, DEFAULT_POLICY, adjustment_for
 
 __all__ = [
     "SinaDataProvider",
+    "SinaUSDataProvider",
     "TencentDataProvider",
     "EastMoneyDataProvider",
     "market",

@@ -312,7 +312,7 @@ canvas { width: 100%; display: block; }
 </div>
 
 <div class="footer">
-  数据来源：新浪财经公开接口（前复权日线） | 形态识别：Python Core Engine | 本工具基于技术形态量化分析，仅供学习参考，不构成投资建议<br>
+  数据来源：A股 腾讯前复权日线 / 美股 新浪美股·拆股调整（分红未调整） | 形态识别：Python Core Engine | 本工具基于技术形态量化分析，仅供学习参考，不构成投资建议<br>
   股市有风险，投资需谨慎
 </div>
 
@@ -610,6 +610,19 @@ async function fetchPythonDoc(code, asOf) {
 // doc.bars（[day,o,h,l,c,v]）→ 前端图表/指标共用的同一份 K 线
 function docToV4Data(doc) {
   return doc.bars.map(b => ({ date: b[0], open: b[1], high: b[2], low: b[3], close: b[4], volume: b[5] }));
+}
+
+// 数据口径标签：A 股 = 腾讯前复权(qfq)；美股 = 新浪·拆股调整（分红未调整）。
+function adjustLabel(doc, isUS) {
+  if (isUS) return '新浪美股·拆股调整';
+  return '前复权(qfq)';
+}
+
+// 美股口径备注：拆股已调整、分红未调整（来自 Python provenance.adjustment_note）。
+function adjustmentNote(doc, isUS) {
+  if (!isUS) return '';
+  const note = doc && doc.input && doc.input.provenance && doc.input.provenance.adjustment_note;
+  return note || '拆股已调整、分红未调整';
 }
 
 // ---------------- Python 信号层合同（R67-1 / R67-2 / R67-4） ----------------
@@ -1952,7 +1965,7 @@ async function doAnalyze() {
   const btn = document.getElementById('analyzeBtn');
   btn.disabled = true; btn.textContent = '分析中...';
   const area = document.getElementById('resultArea');
-  area.innerHTML = '<div class="loading"><div class="spinner"></div>正在由 Python Canonical Core 分析（前复权250日）...</div>';
+  area.innerHTML = '<div class="loading"><div class="spinner"></div>正在由 Python Canonical Core 分析（250日窗口）...</div>';
   const isBacktest = document.getElementById('backtestMode').checked;
   const backtestDate = isBacktest ? document.getElementById('backtestDate').value : null;
   if (isBacktest && !backtestDate) { alert('请选择回测日期'); btn.disabled = false; btn.textContent = '开始分析'; return; }
@@ -2239,7 +2252,7 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
       <span class="engine-badge ${engineMode === 'core' ? 'core' : 'fallback'}" title="${engineMode === 'core' ? '个股8形态/阶段/信号强度/颈线/目标/止损全部由 Python Canonical Core 统一计算，前端只展示' : '离线CSV：仅显示K线与技术指标，不做任何形态结论'}" onclick="showEngineDetail('${engineMode}')">
         ${engineMode === 'core' ? 'Python Core·8形态' : '⚠️ 离线CSV·不做形态'}
       </span>
-      ${engineMode === 'core' && doc?.input?.adjustment ? `<span style="font-size:11px;color:#556677;">数据:前复权(qfq)·${doc.bars.length}根</span>` : ''}
+      ${engineMode === 'core' && doc?.input?.adjustment ? `<span style="font-size:11px;color:#556677;">数据:${adjustLabel(doc, isUS)}·${doc.bars.length}根</span>` : ''}
     </div>
 
     ${offline ? `
@@ -2421,7 +2434,7 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
       <div style="font-size:12px;color:#aabbcc;line-height:1.7;">${best.desc || ''}</div>
       ${bestDetail.notes ? `<div style="font-size:11px;color:#8899aa;line-height:1.6;margin-top:8px;padding-top:8px;border-top:1px solid #2a3441;">${bestDetail.notes}</div>` : ''}
       <div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;font-size:10px;color:#556677;">
-        <span style="padding:2px 8px;border-radius:8px;background:#1a2332;">复权：前复权(qfq)</span>
+        <span style="padding:2px 8px;border-radius:8px;background:#1a2332;">复权：${adjustLabel(doc, isUS)}</span>
         <span style="padding:2px 8px;border-radius:8px;background:#1a2332;">区间：${data[0].date.slice(0,10)} ~ ${last.date.slice(0,10)}</span>
         <span style="padding:2px 8px;border-radius:8px;background:#1a2332;">result：${(doc.core && doc.core.result_sha256) ? doc.core.result_sha256.slice(0,10) : 'n/a'}</span>
       </div>`}
@@ -2652,8 +2665,12 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
         </div>
         <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
           <span style="font-size:12px;color:#8899aa;">数据复权</span>
-          <span style="font-size:12px;color:#f0f0f0;">前复权 qfq · ${doc.input?.bar_count || n} 根</span>
+          <span style="font-size:12px;color:#f0f0f0;">${adjustLabel(doc, isUS)} · ${doc.input?.bar_count || n} 根</span>
         </div>
+        ${isUS ? `<div style="display:flex;justify-content:space-between;margin-bottom:6px;">
+          <span style="font-size:12px;color:#8899aa;">口径备注</span>
+          <span style="font-size:12px;color:#f0f0f0;">${adjustmentNote(doc, isUS)}</span>
+        </div>` : ''}
         <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
           <span style="font-size:12px;color:#8899aa;">数据区间</span>
           <span style="font-size:11px;color:#aabbcc;">${doc.input?.first_date || data[0].date} ~ ${doc.input?.last_date || last.date}</span>

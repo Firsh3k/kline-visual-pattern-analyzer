@@ -142,17 +142,32 @@ def _fetch_series_for(code: str, symbol: str, adjustment: str, as_of: str | None
 
 
 def _fetch_series_us(symbol: str, adjustment: str, as_of: str | None = None):
-    """用 EastMoneyDataProvider 拉美股日线；fqt 严格对应复权，失败 fail-closed。"""
+    """美股取数路由：默认新浪美股（拆股前复权，分红未调整）；
+    ``US_MARKET_PROVIDER=eastmoney`` 切回东方财富（代码保留，默认不调用）。
+    两个数据源失败均 fail-closed：不做本地算法兜底，不静默降级。"""
+    import os
     from core import AdjustmentType, FrequencyType
-    from core.market_data.eastmoney_provider import EastMoneyDataProvider
     adj = AdjustmentType.FORWARD if adjustment == "qfq" else AdjustmentType.NONE
     start = _fetch_start(as_of)
-    series = EastMoneyDataProvider().fetch_klines(
-        symbol, start_date=start, frequency=FrequencyType.DAILY, adjustment=adj)
+    provider_name = os.environ.get("US_MARKET_PROVIDER", "sina").strip().lower()
+
+    if provider_name == "sina":
+        from core.market_data.sina_us import SinaUSDataProvider
+        series = SinaUSDataProvider().fetch_klines(
+            symbol, start_date=start, frequency=FrequencyType.DAILY, adjustment=adj)
+    elif provider_name == "eastmoney":
+        from core.market_data.eastmoney_provider import EastMoneyDataProvider
+        series = EastMoneyDataProvider().fetch_klines(
+            symbol, start_date=start, frequency=FrequencyType.DAILY, adjustment=adj)
+        if series.adjustment != adj:
+            raise RuntimeError(f"复权方式不一致：请求 {adj.value}，返回 {series.adjustment.value}")
+    else:
+        raise RuntimeError(
+            f"未知美股数据源 US_MARKET_PROVIDER={provider_name!r}"
+            f"（可选 sina / eastmoney），fail-closed")
+
     if not series.bars:
         raise RuntimeError(f"{symbol} 行情返回为空")
-    if series.adjustment != adj:
-        raise RuntimeError(f"复权方式不一致：请求 {adj.value}，返回 {series.adjustment.value}")
     return series
 
 
@@ -224,7 +239,7 @@ def _provenance(series, adjustment: str) -> dict:
             qr = series.quality_report.to_dict()
         except Exception:  # noqa: BLE001
             qr = None
-    return {
+    prov = {
         "source": getattr(series.source, "value", "tencent"),
         "mode": "live",
         "adjustment": getattr(series.adjustment, "value", adjustment),
@@ -232,6 +247,18 @@ def _provenance(series, adjustment: str) -> dict:
         "raw_payload_sha256": raw_hash,
         "quality_report": qr,
     }
+    # 美股新浪拆股调整口径溯源（A 股腾讯路径无这些属性，保持缺省，不影响既有出参）。
+    if getattr(series, "adjustment_label", None):
+        prov["adjust"] = series.adjustment_label
+        prov["split_adjusted"] = True
+        prov["dividends_adjusted"] = False
+    if getattr(series, "adjustment_note", None):
+        prov["adjustment_note"] = series.adjustment_note
+    if getattr(series, "split_events", None) is not None:
+        prov["split_events"] = series.split_events
+    if getattr(series, "unresolved_split_warnings", None) is not None:
+        prov["unresolved_split_warnings"] = series.unresolved_split_warnings
+    return prov
 
 
 def analyze_stock(code: str, as_of: str | None = None, adjustment: str = "qfq") -> dict:

@@ -418,7 +418,7 @@ def analyze(code: str, raw_bars: Iterable[Mapping[str, Any]], *, adjustment: str
             "bar_count": len(bars),
             "first_date": bars[0]["day"],
             "last_date": last_date,
-            "adjustment": adjustment,
+            "adjustment": provenance.get("adjust", adjustment),
             "provenance": _roundtrip(dict(provenance)),
         },
         "engine": {"core_version": CORE_VERSION, "engine_commit": engine_commit(),

@@ -1,16 +1,16 @@
 """
-新浪美股 provider + 拆股前复权 — 确定性单元测试（不访问网络，CI 可重复）。
+新浪美股 provider + 拆股「候选 → 注册表核验 → 调整」三段架构 — 确定性单元测试（不联网）。
 
 覆盖：
-  - 解析：正常记录 / 空数组（BRK_B 同款 []）/ 字段缺失 / 非数值 / 乱序与重复日期；
-  - 拆股识别三道护栏：价格主判据（6%）、OHLC 同比例（3%）、量能在场（≥1.15）；
-    多 n tie-break；未命中大跳空 WARN 边界（BRK.B 2010-01-21 50:1 已知边界固化）；
-  - 前复权：单起 / 多起拆股累计倍数，历史价除以倍数、量乘以倍数，最新价不变；
-  - 全历史回归：AAPL 三处 + NVDA 两处实测断点，调整后日环比 |Δ| 落在容差内；
-    两处误判（2000-09-29 OHLC 离散暴跌、2001-01-02 缩量单位断点）进 WARN 不调整；
-  - 执行器路由：默认 sina，US_MARKET_PROVIDER=eastmoney 保留，非法值 fail-closed。
+  - 候选段：价格比接近 1/n / 放量大跌 / 显著跳空只产出候选，不改价格；
+  - 核验段：注册表命中 + 源有未调整断点 → confirmed；注册表有但源站已调 → info；
+    注册表有但落入缺口 → unverifiable_gap；候选未命中注册表 → unverified_candidate；
+  - 调整段：仅 confirmed 事件前复权（历史价除累计倍数、量乘倍数，最新价不变）；
+  - provider：解析 / 空数组 fail-closed / end_date 过滤 / none 真不复权 /
+    窗口内未核验候选 fail-closed / fetch_range 元信息；
+  - 执行器：end_date 透传；provenance 由 source + adjust 单一推导（sina/eastmoney 双模式）。
 
-真实新浪网络取数属外部依赖，不在此硬闸门内（见文件末尾的 skip 守卫）。
+真实新浪网络取数属外部依赖，见文件末尾的 skip 守卫（SKIP_NETWORK_TESTS=1 跳过）。
 """
 import json
 import os
@@ -24,6 +24,7 @@ if APP not in sys.path:
     sys.path.insert(0, APP)
 
 from core.market_data import sina_us as SU  # noqa: E402
+from core.market_data import us_corporate_actions as CA  # noqa: E402
 from core.interfaces import MarketDataError  # noqa: E402
 
 
@@ -32,157 +33,149 @@ def _record(day, o, h, l, c, v, a="0"):
             "v": str(v), "a": str(a)}
 
 
-def _bars_from_rows(rows):
-    """把纯 dict 行转成 detect_splits 可消费的形态；缺省 OHLC 取收盘价。"""
+def _rows(pairs):
+    """把 [(date, close, volume, open, high, low), ...] 转成核验段可消费的行。"""
     out = []
-    for r in rows:
-        close = r["close"]
-        out.append({
-            "date": r["date"],
-            "open": r.get("open", close),
-            "high": r.get("high", r.get("open", close)),
-            "low": r.get("low", close),
-            "close": close,
-            "volume": r["volume"],
-        })
+    for item in pairs:
+        date, close, volume = item[0], item[1], item[2]
+        open_ = item[3] if len(item) > 3 else close
+        high = item[4] if len(item) > 4 else open_
+        low = item[5] if len(item) > 5 else close
+        out.append({"date": date, "open": open_, "high": high, "low": low,
+                     "close": close, "volume": volume})
     return out
 
 
-# ---------------------------------------------------------------- 识别规则
-class TestDetectSplits:
-    def test_plain_uptrend_no_event_no_warn(self):
+# ---------------------------------------------------------------- 候选段
+class TestCandidateSegment:
+    def test_plain_uptrend_no_candidate(self):
         rows = [{"date": f"2026-01-{i+1:02d}", "close": 100.0 + i, "volume": 1_000_000}
                 for i in range(10)]
-        events, warns = SU.detect_splits(rows)
-        assert events == [] and warns == []
+        assert SU.detect_split_candidates(rows) == []
 
-    def test_4to1_nvda_style_passes_volume_gate(self):
-        # NVDA 2021-07-20 实测：r=0.2478，量比 2.32 ≥ 1.15 量能门槛，确认拆股。
-        rows = [
-            {"date": "2021-07-19", "open": 716.61, "high": 761.68, "low": 714.62,
-             "close": 751.19, "volume": 18_726_469},
-            {"date": "2021-07-20", "open": 187.30, "high": 188.38, "low": 181.64,
-             "close": 186.12, "volume": 43_468_654},
-        ]
-        events, warns = SU.detect_splits(rows)
+    def test_synthetic_half_crash_is_only_a_candidate(self):
+        # 合成行情：开盘 / 收盘同时腰斩、量比 1.5，无任何公司行动记录。
+        # 旧护栏会直判 2:1；新架构下只能是候选，核验未命中注册表 → 不复权 + 异常提示。
+        rows = _rows([
+            ("2026-11-24", 100.0, 10_000_000, 100.0, 101.0, 99.0),
+            ("2026-11-25", 50.0, 15_000_000, 50.0, 51.0, 49.0),
+        ])
+        candidates = SU.detect_split_candidates(rows)
+        assert len(candidates) == 1
+        c = candidates[0]
+        assert c["date"] == "2026-11-25"
+        assert abs(c["price_ratio"] - 0.5) < 1e-6
+        assert abs(c["volume_ratio"] - 1.5) < 1e-3
+
+        events, warns, infos = SU.verify_actions(rows, "AAPL")
+        assert events == []                      # 未核验：不产生复权事件
+        assert infos == []
+        assert len(warns) == 1
+        assert warns[0]["reason"] == "unverified_candidate"
+
+    def test_aapl_2000_raw_sample_candidate_registry_confirmed(self):
+        # 实测样本：2000-06-20 收 101.25 → 06-21 收 55.63（r=.5494、r_o=.5127、量比 .98）。
+        # 量比 0.98 < 1.15、开收差 0.037 > 0.03：旧价格 + 量能护栏会漏掉它；
+        # 新架构下注册表命中且源有断点 → confirmed，与量能 / OHLC 护栏解耦。
+        rows = _rows([
+            ("2000-06-20", 101.25, 17_922_000, 98.50, 103.94, 98.37),
+            ("2000-06-21", 55.63, 17_500_000, 50.50, 56.94, 50.31),
+        ])
+        events, warns, infos = SU.verify_actions(rows, "AAPL")
         assert len(events) == 1
         ev = events[0]
-        assert ev.n == 4
-        assert abs(ev.price_ratio - 0.2478) < 1e-4
-        assert abs(ev.volume_ratio - 2.3212) < 1e-3
-        assert ev.volume_corroborated is True  # 2.32 ≥ 1.15
+        assert ev.date == "2000-06-21"
+        assert ev.n == 2
+        assert abs(ev.price_ratio - 0.5494) < 1e-4
+        assert abs(ev.volume_ratio - 0.9765) < 1e-3
+        assert warns == [] and infos == []
+
+
+# ---------------------------------------------------------------- 核验段
+class TestVerifyActions:
+    def test_registry_hit_with_breakpoint_confirmed(self):
+        # 注册表命中（AAPL 2014-06-09 7:1）+ 源存在未调整断点 → 完成调整。
+        rows = _rows([
+            ("2014-06-06", 645.57, 10_000_000),
+            ("2014-06-09", 93.70, 60_100_000),
+        ])
+        events, warns, infos = SU.verify_actions(rows, "AAPL")
+        assert len(events) == 1
+        assert events[0].n == 7
+        assert warns == [] and infos == []
+
+    def test_registry_hit_no_breakpoint_source_pre_adjusted(self):
+        # 注册表命中但相邻两日收盘比 ≈1（源站已自行调整）→ 不动价格，记 info。
+        rows = _rows([
+            ("2024-06-07", 120.0, 10_000_000),
+            ("2024-06-10", 121.0, 12_000_000),  # r≈1.008，无断点
+        ])
+        events, warns, infos = SU.verify_actions(rows, "NVDA")
+        assert events == []
+        assert warns == []
+        assert len(infos) == 1
+        assert infos[0]["reason"] == "source_pre_adjusted"
+        assert infos[0]["registry"]["ex_date"] == "2024-06-10"
+
+    def test_registry_hit_inside_gap_unverifiable(self):
+        # 注册表有 2005-02-28 拆股，但该日不在源数据内（缺口两侧各一根）→ unverifiable_gap。
+        rows = _rows([
+            ("2004-12-31", 32.20, 9_949_600),
+            ("2007-03-19", 91.13, 8_000_000),
+        ])
+        events, warns, infos = SU.verify_actions(rows, "AAPL")
+        assert events == []
+        assert infos == []
+        assert len(warns) == 1
+        w = warns[0]
+        assert w["reason"] == "unverifiable_gap"
+        assert w["registry"]["ex_date"] == "2005-02-28"
+        assert w["gap_prev_date"] == "2004-12-31"
+        assert w["gap_next_date"] == "2007-03-19"
+        assert w["gap_days"] == 808
+
+    def test_unverified_candidate_outside_registry(self):
+        rows = _rows([
+            ("2000-09-28", 53.50, 10_000_000, 49.31, 53.81, 48.13),
+            ("2000-09-29", 25.75, 75_800_000, 28.19, 29.00, 25.37),
+        ])
+        events, warns, _ = SU.verify_actions(rows, "AAPL")
+        assert events == []
+        assert warns[0]["reason"] == "unverified_candidate"
+        assert warns[0]["date"] == "2000-09-29"
+
+    def test_nvda_2021_4to1_confirmed(self):
+        rows = _rows([
+            ("2021-07-19", 751.19, 18_726_469, 716.61, 761.68, 714.62),
+            ("2021-07-20", 186.12, 43_468_654, 187.30, 188.38, 181.64),
+        ])
+        events, warns, _ = SU.verify_actions(rows, "NVDA")
+        assert len(events) == 1 and events[0].n == 4
         assert warns == []
 
-    def test_exact_half_but_low_volume_warns_without_adjustment(self):
-        # 2001-01-02 实测：比值精确 0.5、OHLC 同比例，但量比 0.72 < 1.15：
-        # 旧数据 2 倍单位断点，不识别、不调整，进 low_volume_unconfirmed WARN。
-        rows = [
-            {"date": "2001-01-01", "open": 14.69, "high": 15.00, "low": 14.50,
-             "close": 14.88, "volume": 10_000_000},
-            {"date": "2001-01-02", "open": 7.44, "high": 7.62, "low": 7.28,
-             "close": 7.44, "volume": 7_200_000},
-        ]
-        events, warns = SU.detect_splits(rows)
-        assert events == []
-        assert len(warns) == 1
-        w = warns[0]
-        assert w["date"] == "2001-01-02"
-        assert w["reason"] == "low_volume_unconfirmed"
-        assert w["candidate_n"] == 2
-        assert abs(w["price_ratio"] - 0.5) < 1e-4
-        assert abs(w["open_ratio"] - 0.5065) < 1e-3
-        assert abs(w["high_ratio"] - 0.5080) < 1e-3
-        assert abs(w["low_ratio"] - 0.5021) < 1e-3
-        assert abs(w["volume_ratio"] - 0.72) < 1e-3
-
-    def test_crash_day_open_close_divergence_warns_without_adjustment(self):
-        # 2000-09-29 实测：开盘只跌 43%、收盘跌 52%，OHLC 比值离散 15.8%（>3%）：
-        # 纯暴跌，不识别、不调整，进 ohlc_proportionality_failed WARN。
-        rows = [
-            {"date": "2000-09-28", "open": 49.31, "high": 53.81, "low": 48.13,
-             "close": 53.50, "volume": 10_000_000},
-            {"date": "2000-09-29", "open": 28.19, "high": 29.00, "low": 25.37,
-             "close": 25.75, "volume": 75_800_000},
-        ]
-        events, warns = SU.detect_splits(rows)
-        assert events == []
-        assert len(warns) == 1
-        w = warns[0]
-        assert w["date"] == "2000-09-29"
-        assert w["reason"] == "ohlc_proportionality_failed"
-        assert abs(w["open_ratio"] - 0.5717) < 1e-3
-        assert abs(w["high_ratio"] - 0.5389) < 1e-3
-        assert abs(w["low_ratio"] - 0.5271) < 1e-3
-        assert abs(w["price_ratio"] - 0.4813) < 1e-3
-        assert abs(w["volume_ratio"] - 7.58) < 1e-2
-
-    @pytest.mark.parametrize("prev,cur,n,vr", [
-        (645.57, 93.70, 7, 6.01),    # AAPL 2014-06-09 7:1
-        (499.23, 129.04, 4, 4.81),   # AAPL 2020-08-31 4:1
-        (1208.88, 121.79, 10, 7.62), # NVDA 2024-06-10 10:1
-    ])
-    def test_registered_ratios_detected(self, prev, cur, n, vr):
-        rows = [
-            {"date": "2024-06-07", "close": prev, "volume": 10_000_000},
-            {"date": "2024-06-10", "close": cur, "volume": 10_000_000 * vr},
-        ]
-        events, _ = SU.detect_splits(rows)
+    def test_brk_2010_50to1_confirmed_after_registry(self):
+        # 50:1 已入注册表：源有断点 → confirmed 并按 /50 调整（旧轮因集合无 50 仅 WARN）。
+        rows = _rows([
+            ("2010-01-20", 3472.00, 2_378_000, 3376.00, 3502.50, 3340.00),
+            ("2010-01-21", 72.65, 13_780_000, 71.13, 73.43, 70.51),
+        ])
+        events, warns, _ = SU.verify_actions(rows, "BRK.B")
         assert len(events) == 1
-        assert events[0].n == n
+        assert events[0].n == 50
+        assert warns == []
 
-    def test_tie_break_picks_minimum_deviation(self):
-        # 构造一个更靠近 1/4 而非 1/5 的比值
-        rows = [
-            {"date": "d1", "close": 100.0, "volume": 1_000_000},
-            {"date": "d2", "close": 25.5, "volume": 4_000_000},  # r=0.255，距 1/4 = 2%
-        ]
-        events, _ = SU.detect_splits(rows)
-        assert events[0].n == 4
-
-    def test_price_tolerance_boundary(self):
-        inside = [
-            {"date": "d1", "close": 100.0, "volume": 1_000_000},
-            {"date": "d2", "close": 52.9, "volume": 2_000_000},  # r=0.529，距 0.5 5.8% ≤6%
-        ]
-        events, _ = SU.detect_splits(inside)
-        assert len(events) == 1 and events[0].n == 2
-
-        outside = [
-            {"date": "d1", "close": 100.0, "volume": 1_000_000},
-            {"date": "d2", "close": 53.6, "volume": 2_000_000},  # r=0.536，距 0.5 7.2% >6%
-        ]
-        events2, warns2 = SU.detect_splits(outside)
-        assert events2 == []
-        # r=0.536 跌幅 46.4%，未达 WARN 跌幅阈值 60%，也不告警
-        assert warns2 == []
-
-    def test_unmatched_large_gap_warns_but_does_not_adjust(self):
-        # BRK.B 2010-01-21 实测 50:1：r=0.0209，量比 5.79；n=50 不在已登记集合 → WARN
-        rows = [
-            {"date": "2010-01-20", "close": 3472.00, "volume": 2_378_000},
-            {"date": "2010-01-21", "close": 72.65, "volume": 13_780_000},
-        ]
-        events, warns = SU.detect_splits(rows)
-        assert events == []
-        assert len(warns) == 1
-        w = warns[0]
-        assert w["date"] == "2010-01-21"
-        assert abs(w["price_ratio"] - 0.020925) < 1e-4
-        assert abs(w["volume_ratio"] - 5.7948) < 1e-3
-        assert w["reason"] == "large_drop_unmatched_split_ratio"
-
-    def test_warn_requires_volume_corroboration(self):
-        # 大跌幅但缩量：既不识别也不 WARN（避免把普通暴跌误报成拆股）。
-        # r=0.08 不命中任何已登记 1/n；vr=0.5 <1.3 不满足 WARN 佐证。
-        rows = [
-            {"date": "d1", "close": 100.0, "volume": 10_000_000},
-            {"date": "d2", "close": 8.0, "volume": 5_000_000},
-        ]
-        events, warns = SU.detect_splits(rows)
-        assert events == [] and warns == []
+    def test_registry_covers_required_universe(self):
+        # 注册表至少覆盖 AAPL 5 次、NVDA 2 次、BRK.B 1 次，且来源字段齐全。
+        for ticker, expected in [("AAPL", 5), ("NVDA", 2), ("BRK.B", 1)]:
+            actions = CA.actions_for(ticker)
+            assert len(actions) == expected
+            for a in actions:
+                assert a.source_url.startswith("http")
+                assert a.retrieved_at
+                assert a.ratio_n > 1
 
 
-# ---------------------------------------------------------------- 前复权
+# ---------------------------------------------------------------- 调整段
 def _bar(date, close, volume, open_=None, high=None, low=None):
     from core.types import (MarketDataBar, DataProvenance, DataSourceType,
                             AdjustmentType, DataQualityFlag)
@@ -193,18 +186,23 @@ def _bar(date, close, volume, open_=None, high=None, low=None):
                          low=low or close, close=close, volume=volume, provenance=prov)
 
 
+def _event(date, n, prev_close, close):
+    return SU.SplitEvent(
+        date=date, prev_close=prev_close, close=close,
+        price_ratio=close / prev_close, open_ratio=None, volume_ratio=None,
+        n=n, price_deviation=0.0, source_title="test", source_url="https://example.com")
+
+
 class TestForwardAdjustment:
     def test_single_split_halves_history_doubles_volume(self):
         bars = [
             _bar("2020-08-27", 500.0, 10_000_000),
             _bar("2020-08-28", 499.23, 11_000_000),
-            _bar("2020-08-31", 129.04, 53_000_000),  # 4:1 生效日
+            _bar("2020-08-31", 129.04, 53_000_000),
             _bar("2020-09-01", 130.00, 40_000_000),
         ]
-        events, _ = SU.detect_splits(_bars_from_rows(
-            [{"date": b.date, "close": b.close, "volume": b.volume} for b in bars]))
+        events = [_event("2020-08-31", 4, 499.23, 129.04)]
         adj = SU.apply_split_forward_adjustment(bars, events)
-        # 生效日及之后不变；之前价格 /4，量 *4
         assert adj[2].close == pytest.approx(129.04)
         assert adj[3].close == pytest.approx(130.00)
         assert adj[1].close == pytest.approx(499.23 / 4)
@@ -213,13 +211,13 @@ class TestForwardAdjustment:
 
     def test_multiple_splits_cumulative_factor(self):
         bars = [
-            _bar("2014-06-06", 645.0, 1_000_000),   # 两次拆股之前：因子 7*4=28
-            _bar("2014-06-09", 93.70, 6_000_000),   # 7:1 生效日
-            _bar("2020-08-28", 499.23, 11_000_000), # 7:1 之后、4:1 之前：因子 4
-            _bar("2020-08-31", 129.04, 53_000_000), # 4:1 生效日
+            _bar("2014-06-06", 645.0, 1_000_000),
+            _bar("2014-06-09", 93.70, 6_000_000),
+            _bar("2020-08-28", 499.23, 11_000_000),
+            _bar("2020-08-31", 129.04, 53_000_000),
         ]
-        rows = [{"date": b.date, "close": b.close, "volume": b.volume} for b in bars]
-        events, _ = SU.detect_splits(_bars_from_rows(rows))
+        events = [_event("2014-06-09", 7, 645.0, 93.70),
+                  _event("2020-08-31", 4, 499.23, 129.04)]
         adj = SU.apply_split_forward_adjustment(bars, events)
         assert adj[0].close == pytest.approx(645.0 / 28)
         assert adj[0].volume == pytest.approx(1_000_000 * 28)
@@ -230,56 +228,6 @@ class TestForwardAdjustment:
         bars = [_bar("d1", 100.0, 1_000_000), _bar("d2", 101.0, 1_100_000)]
         adj = SU.apply_split_forward_adjustment(bars, [])
         assert [b.close for b in adj] == [100.0, 101.0]
-
-
-# ---------------------------------------------------------------- 实测断点回归
-class TestRealBreakpointRegression:
-    """以实测原始行情片段为输入（不联网），验证全历史调整后断点不再出现拆股式跳空。"""
-
-    def _adjusted_gap(self, prev_day, prev_close, cur_day, cur_close, vol_ratio):
-        bars = [
-            _bar(prev_day, prev_close, 10_000_000),
-            _bar(cur_day, cur_close, 10_000_000 * vol_ratio),
-        ]
-        rows = [{"date": b.date, "close": b.close, "volume": b.volume} for b in bars]
-        events, warns = SU.detect_splits(_bars_from_rows(rows))
-        adj = SU.apply_split_forward_adjustment(bars, events)
-        gap = abs(adj[1].close - adj[0].close) / adj[0].close
-        return events, warns, gap
-
-    def test_aapl_1987_2to1(self):
-        events, _, gap = self._adjusted_gap("1987-06-15", 78.50, "1987-06-16", 41.50, 1.32)
-        assert events[0].n == 2
-        # 该断点原始 r=0.5287 距 1/2 偏差 5.73%（除权日正常波动残留），放宽到识别容差 6%
-        assert gap < 0.06
-
-    def test_aapl_2014_7to1(self):
-        events, _, gap = self._adjusted_gap("2014-06-06", 645.57, "2014-06-09", 93.70, 6.01)
-        assert events[0].n == 7
-        assert gap < 0.05
-
-    def test_aapl_2020_4to1(self):
-        events, _, gap = self._adjusted_gap("2020-08-28", 499.23, "2020-08-31", 129.04, 4.81)
-        assert events[0].n == 4
-        assert gap < 0.05
-
-    def test_nvda_2021_4to1(self):
-        events, _, gap = self._adjusted_gap("2021-07-19", 751.19, "2021-07-20", 186.12, 2.32)
-        assert events[0].n == 4
-        assert gap < 0.05
-
-    def test_nvda_2024_10to1(self):
-        events, _, gap = self._adjusted_gap("2024-06-07", 1208.88, "2024-06-10", 121.79, 7.62)
-        assert events[0].n == 10
-        assert gap < 0.05
-
-    def test_brk_2010_50to1_remains_unadjusted_warned(self):
-        # n=50 不在已登记集合：不识别、不调整，WARN 留痕（已知边界，交人工复核）。
-        events, warns, gap = self._adjusted_gap("2010-01-20", 3472.00,
-                                               "2010-01-21", 72.65, 5.79)
-        assert events == []
-        assert warns and warns[0]["date"] == "2010-01-21"
-        assert gap > 0.90  # 未调整，跳空原样保留
 
 
 # ---------------------------------------------------------------- Provider（mock HTTP）
@@ -318,9 +266,44 @@ class TestSinaUSProvider:
         assert b.provenance.quality_flag == SU.DataQualityFlag.ADJUSTED
         assert series.split_events == []
         assert series.unresolved_split_warnings == []
+        assert series.fetch_range["first"] == "2026-11-24"
+        assert series.fetch_range["last"] == "2026-11-25"
+
+    def test_end_date_filter_excludes_future_bars(self, monkeypatch):
+        records = [
+            _record("2024-02-28", 100.0, 101.0, 99.0, 100.0, 1_000_000),
+            _record("2024-02-29", 101.0, 102.0, 100.0, 101.0, 1_000_000),
+            _record("2024-03-01", 102.0, 103.0, 101.0, 102.0, 1_000_000),
+            _record("2024-03-04", 103.0, 104.0, 102.0, 103.0, 1_000_000),
+        ]
+        p = _provider(monkeypatch, lambda url, timeout=20: _payload(records))
+        series = p.fetch_klines("usAAPL", start_date="2024-01-01",
+                                end_date="2024-03-01")
+        dates = [b.date for b in series.bars]
+        assert dates == ["2024-02-28", "2024-02-29", "2024-03-01"]
+        assert series.fetch_range["requested_end"] == "2024-03-01"
+
+    def test_end_date_filters_to_empty_fail_closed(self, monkeypatch):
+        records = [_record("2026-11-25", 346.0, 352.0, 344.0, 349.0, 60_000_000)]
+        p = _provider(monkeypatch, lambda url, timeout=20: _payload(records))
+        with pytest.raises(MarketDataError, match="日期过滤后无 K 线"):
+            p.fetch_klines("usAAPL", start_date="2020-01-01", end_date="2000-01-01")
+
+    def test_none_adjustment_keeps_raw_prices(self, monkeypatch):
+        records = [
+            _record("2020-08-28", 499.23, 500.0, 498.0, 499.23, 11_000_000),
+            _record("2020-08-31", 129.04, 130.0, 128.0, 129.04, 53_000_000),
+        ]
+        from core import AdjustmentType
+        p = _provider(monkeypatch, lambda url, timeout=20: _payload(records))
+        series = p.fetch_klines("usAAPL", adjustment=AdjustmentType.NONE)
+        assert series.adjustment_label == "none"
+        assert series.adjustment_note == "不复权（原始行情，含拆股跳空与分红）"
+        assert series.split_events == []
+        # 原始腰斩价格原样保留，不复权。
+        assert series.bars[1].close == pytest.approx(129.04)
 
     def test_empty_array_fail_closed(self, monkeypatch):
-        # 新浪对无代码返回 []（实测 BRK_B 即空数组）；空序列 fail-closed，不兜底。
         p = _provider(monkeypatch, lambda url, timeout=20: "[]")
         with pytest.raises(MarketDataError, match="空 K 线数组"):
             p.fetch_klines("usAAPL")
@@ -342,7 +325,7 @@ class TestSinaUSProvider:
         records = [
             _record("2026-11-25", 346.0, 352.0, 344.0, 349.0, 60_000_000),
             _record("2026-11-24", 340.0, 348.0, 338.0, 345.0, 50_000_000),
-            _record("2026-11-24", 341.0, 349.0, 339.0, 346.0, 51_000_000),  # 重复：保留最后一根
+            _record("2026-11-24", 341.0, 349.0, 339.0, 346.0, 51_000_000),
         ]
         p = _provider(monkeypatch, lambda url, timeout=20: _payload(records))
         series = p.fetch_klines("usAAPL")
@@ -350,7 +333,7 @@ class TestSinaUSProvider:
         assert dates == sorted(dates)
         assert len(series.bars) == 2
         dup = next(b for b in series.bars if b.date == "2026-11-24")
-        assert dup.close == 346.0  # 后出现的覆盖
+        assert dup.close == 346.0
 
     def test_dot_ticker_passes_through_to_url(self, monkeypatch):
         records = [_record("2026-11-25", 70.0, 72.0, 69.0, 71.0, 1_000_000)]
@@ -380,22 +363,18 @@ class TestSinaUSProvider:
         with pytest.raises(MarketDataError, match="仅服务美股"):
             p.fetch_klines("sh600519")
 
-    def test_unresolved_warning_attached_to_series(self, monkeypatch):
-        # 未命中已登记倍数的大跳空（仿 BRK.B 50:1 形态）：不识别、不调整，WARN 挂在 series 上。
-        # 日期落在已核实年份内，避免触发美股日历 2010 未核实 fail-closed。
+    def test_unverified_in_window_fail_closed(self, monkeypatch):
+        # 窗口内（仅两根）未核验候选：fail-closed 抛错，阻断形态结论，不照常出结果。
         records = [
-            _record("2026-11-24", 100.0, 101.0, 99.0, 100.0, 2_378_000),
-            _record("2026-11-25", 2.09, 2.2, 2.0, 2.09, 13_780_000),
+            _record("2026-11-24", 100.0, 101.0, 99.0, 100.0, 10_000_000),
+            _record("2026-11-25", 50.0, 51.0, 49.0, 50.0, 15_000_000),
         ]
         p = _provider(monkeypatch, lambda url, timeout=20: _payload(records))
-        series = p.fetch_klines("usBRK.B")
-        assert series.split_events == []
-        assert len(series.unresolved_split_warnings) == 1
-        assert series.unresolved_split_warnings[0]["date"] == "2026-11-25"
-        assert series.unresolved_split_warnings[0]["reason"] == "large_drop_unmatched_split_ratio"
+        with pytest.raises(MarketDataError, match="未核验拆股断点"):
+            p.fetch_klines("usAAPL")
 
 
-# ---------------------------------------------------------------- 执行器路由
+# ---------------------------------------------------------------- 执行器路由 / 口径
 class TestExecutorRouting:
     def _analyzer(self):
         import importlib.util
@@ -405,45 +384,50 @@ class TestExecutorRouting:
         spec.loader.exec_module(mod)
         return mod
 
-    def test_default_provider_is_sina(self, monkeypatch):
+    def test_end_date_passed_through_us_sina(self, monkeypatch):
         mod = self._analyzer()
         monkeypatch.delenv("US_MARKET_PROVIDER", raising=False)
         calls = []
 
         class FakeSina:
             def fetch_klines(self, *a, **k):
-                calls.append(("sina", a, k))
-                return _stub_series()
-
-        class FakeEM:
-            def fetch_klines(self, *a, **k):
-                calls.append(("eastmoney", a, k))
+                calls.append(k)
                 return _stub_series()
 
         import core.market_data.sina_us as su_mod
         monkeypatch.setattr(su_mod, "SinaUSDataProvider", FakeSina)
-        from core.market_data import eastmoney_provider as em_mod
-        monkeypatch.setattr(em_mod, "EastMoneyDataProvider", FakeEM)
+        mod._fetch_series_us("usAAPL", "qfq", as_of="2024-03-01")
+        assert calls[0]["end_date"] == "2024-03-01"
+        assert calls[0]["start_date"]
 
-        series = mod._fetch_series_us("usAAPL", "qfq")
-        assert [c[0] for c in calls] == ["sina"]
-        assert series.source.value == "sina"
-
-    def test_eastmoney_opt_in_via_env(self, monkeypatch):
+    def test_end_date_passed_through_eastmoney(self, monkeypatch):
         mod = self._analyzer()
         monkeypatch.setenv("US_MARKET_PROVIDER", "eastmoney")
         calls = []
 
         class FakeEM:
             def fetch_klines(self, *a, **k):
-                calls.append(("eastmoney", a, k))
-                return _stub_series(adjustment_label=None, source="eastmoney")
+                calls.append(k)
+                return _stub_series(source="eastmoney", adjustment_label=None)
 
         from core.market_data import eastmoney_provider as em_mod
         monkeypatch.setattr(em_mod, "EastMoneyDataProvider", FakeEM)
-        series = mod._fetch_series_us("usAAPL", "qfq")
-        assert [c[0] for c in calls] == ["eastmoney"]
-        assert series.source.value == "eastmoney"
+        mod._fetch_series_us("usAAPL", "qfq", as_of="2024-03-01")
+        assert calls[0]["end_date"] == "2024-03-01"
+
+    def test_end_date_passed_through_cn(self, monkeypatch):
+        mod = self._analyzer()
+        calls = []
+
+        class FakeTencent:
+            def fetch_klines(self, *a, **k):
+                calls.append(k)
+                return _stub_series(source="tencent", adjustment_label=None)
+
+        import core.market_data.tencent_provider as tp
+        monkeypatch.setattr(tp, "TencentDataProvider", FakeTencent)
+        mod._fetch_series_cn("sh600519", "qfq", as_of="2024-03-01")
+        assert calls[0]["end_date"] == "2024-03-01"
 
     def test_unknown_provider_fail_closed(self, monkeypatch):
         mod = self._analyzer()
@@ -451,18 +435,46 @@ class TestExecutorRouting:
         with pytest.raises(RuntimeError, match="未知美股数据源"):
             mod._fetch_series_us("usAAPL", "qfq")
 
+    @pytest.mark.parametrize("source,adjustment,expected_adjust,split,div", [
+        ("sina", "qfq", "split_only", True, False),
+        ("sina", "none", "none", False, False),
+        ("eastmoney", "qfq", "qfq", True, True),
+        ("tencent", "qfq", "qfq", True, True),
+    ])
+    def test_provenance_derivation(self, source, adjustment, expected_adjust, split, div):
+        mod = self._analyzer()
+        series = _stub_series(source=source, adjustment_label=None,
+                              adj_value=adjustment)
+        prov = mod._provenance(series, adjustment)
+        assert prov["source"] == source
+        assert prov["adjust"] == expected_adjust
+        assert prov["split_adjusted"] is split
+        assert prov["dividends_adjusted"] is div
+        assert prov["adjustment"] == adjustment  # 请求值原样保留
+        assert prov["source_label"] == mod._SOURCE_LABELS[source]
 
-def _stub_series(adjustment_label="split_only", source="sina"):
+    def test_sina_none_prices_remain_raw_flags_false(self, monkeypatch):
+        # 请求 none + 新浪：真不复权（split/dividends 均 false），价格保持原始。
+        mod = self._analyzer()
+        series = _stub_series(source="sina", adjustment_label=None, adj_value="none")
+        prov = mod._provenance(series, "none")
+        assert prov["adjust"] == "none"
+        assert prov["split_adjusted"] is False
+        assert prov["dividends_adjusted"] is False
+
+
+def _stub_series(source="sina", adjustment_label="split_only", adj_value="qfq"):
     from core.types import (MarketDataSeries, DataSourceType, AdjustmentType,
                             FrequencyType, DataProvenance, DataQualityFlag, MarketDataBar)
     src = DataSourceType(source)
+    adj = AdjustmentType.FORWARD if adj_value == "qfq" else AdjustmentType.NONE
     prov = DataProvenance(source=src, url="x", fetched_at="",
-                          raw_payload_hash="", adjustment_applied=AdjustmentType.FORWARD,
+                          raw_payload_hash="", adjustment_applied=adj,
                           quality_flag=DataQualityFlag.ADJUSTED)
     bars = [MarketDataBar(date="2026-11-25", open=346.0, high=352.0, low=344.0,
                           close=349.0, volume=60_000_000, provenance=prov)]
     series = MarketDataSeries(symbol="usAAPL", name="AAPL", frequency=FrequencyType.DAILY,
-                              adjustment=AdjustmentType.FORWARD, trading_calendar="NASDAQ",
+                              adjustment=adj, trading_calendar="NASDAQ",
                               source=src, fetched_at="", bars=bars)
     if adjustment_label:
         series.adjustment_label = adjustment_label
@@ -473,40 +485,68 @@ def _stub_series(adjustment_label="split_only", source="sina"):
 
 # ---------------------------------------------------------------- 联网冒烟（非阻塞）
 @pytest.mark.skipif(os.environ.get("SKIP_NETWORK_TESTS") == "1",
-                     reason="联网冒烟用例，SKIP_NETWORK_TESTS=1 跳过")
+                    reason="联网冒烟用例，SKIP_NETWORK_TESTS=1 跳过")
 class TestSinaUSLiveSmoke:
-    def test_aapl_full_history_tail_250(self):
-        series = SU.SinaUSDataProvider().fetch_klines("usAAPL")
+    def test_aapl_as_of_2024_03_01_tail_250(self):
+        # P1-A 真实新浪解析路径：截止日透传后，末根 ≤ as_of，根数 = 250。
+        series = SU.SinaUSDataProvider().fetch_klines(
+            "usAAPL", start_date="2023-01-01", end_date="2024-03-01",
+            adjustment=__import__("core").AdjustmentType.FORWARD)
         assert len(series.bars) == 250
-        assert series.bars[0].date < series.bars[-1].date
-        assert series.source == SU.DataSourceType.SINA
-        assert series.adjustment_label == "split_only"
+        assert series.bars[-1].date <= "2024-03-01"
+        assert series.fetch_range["requested_end"] == "2024-03-01"
 
-    def test_aapl_events_exactly_three_false_positives_warned(self):
-        # 全历史回归：AAPL 仅 1987 / 2014 / 2020 三起真拆股；两处误判进 WARN。
+    def test_as_of_weekend_returns_last_trading_day(self):
+        # 2024-03-02 是周六：末根为截止日前最后一个交易日，仍 ≤ as_of。
+        series = SU.SinaUSDataProvider().fetch_klines(
+            "usAAPL", start_date="2024-01-01", end_date="2024-03-02",
+            adjustment=__import__("core").AdjustmentType.FORWARD)
+        assert series.bars[-1].date <= "2024-03-02"
+        assert series.bars[-1].date < "2024-03-02"
+
+    def test_as_of_before_data_start_fail_closed(self):
+        # as_of 早于数据起点：过滤后为空，继续 fail-closed，不回退给最近的行情。
+        with pytest.raises(MarketDataError, match="日期过滤后无 K 线"):
+            SU.SinaUSDataProvider().fetch_klines(
+                "usAAPL", start_date="1980-01-01", end_date="1980-06-01")
+
+    def test_aapl_events_registry_and_gap(self):
         series = SU.SinaUSDataProvider().fetch_klines("usAAPL")
         dates = [e["date"] for e in series.split_events]
-        assert dates == ["1987-06-16", "2014-06-09", "2020-08-31"]
+        assert dates == ["1987-06-16", "2000-06-21", "2014-06-09", "2020-08-31"]
         warn_by_date = {w["date"]: w for w in series.unresolved_split_warnings}
+        # 2005-02-28 落入缺口：unverifiable_gap，不补倍数。
+        assert "2005-02-28" in warn_by_date
+        assert warn_by_date["2005-02-28"]["reason"] == "unverifiable_gap"
+        # 两处纯暴跌 / 缩量断点：注册表未命中 → unverified_candidate（窗口外 WARN）。
         assert "2000-09-29" in warn_by_date
-        assert warn_by_date["2000-09-29"]["reason"] == "ohlc_proportionality_failed"
+        assert warn_by_date["2000-09-29"]["reason"] == "unverified_candidate"
         assert "2001-01-02" in warn_by_date
-        assert warn_by_date["2001-01-02"]["reason"] == "low_volume_unconfirmed"
-        for warn in warn_by_date.values():
-            assert warn["price_ratio"] is not None
-            assert warn["open_ratio"] is not None
-            assert warn["high_ratio"] is not None
-            assert warn["low_ratio"] is not None
+        assert warn_by_date["2001-01-02"]["reason"] == "unverified_candidate"
 
     def test_nvda_two_events_live(self):
         series = SU.SinaUSDataProvider().fetch_klines("usNVDA")
         dates = [e["date"] for e in series.split_events]
         assert dates == ["2021-07-20", "2024-06-10"]
 
-    def test_brk_dot_b_live(self):
+    def test_brk_dot_b_confirmed_50to1(self):
         series = SU.SinaUSDataProvider().fetch_klines("usBRK.B")
         assert len(series.bars) == 250
         assert series.symbol == "usBRK.B"
-        assert series.split_events == []
-        reasons = [w["reason"] for w in series.unresolved_split_warnings]
-        assert reasons == ["large_drop_unmatched_split_ratio"]
+        assert len(series.split_events) == 1
+        assert series.split_events[0]["date"] == "2010-01-21"
+        assert series.split_events[0]["n"] == 50
+
+    def test_confirmed_breakpoints_adjusted_gap_under_6pct(self):
+        # 调整后各 confirmed 断点日收盘环比仍 <6%，不许退化出拆股式跳空。
+        for ticker in ("AAPL", "NVDA", "BRK.B"):
+            series = SU.SinaUSDataProvider().fetch_klines(f"us{ticker}")
+            by_date = {b.date: b.close for b in series.bars}
+            dates = [b.date for b in series.bars]
+            for ev in series.split_events:
+                if ev["date"] not in by_date:
+                    continue  # 事件日在窗口外，跳过日环比断言
+                idx = dates.index(ev["date"])
+                prev_close = series.bars[idx - 1].close
+                gap = abs(by_date[ev["date"]] - prev_close) / prev_close
+                assert gap < 0.06, f"{ticker} {ev['date']} 调整后日环比 {gap:.4f} ≥6%"

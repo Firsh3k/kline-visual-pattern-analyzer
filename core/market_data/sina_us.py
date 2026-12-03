@@ -8,26 +8,24 @@ API:
 接口无复权参数（``type=qfq`` / ``fq=qfq`` / ``num=260`` 均无效），一律返回不复权原始行情。
 
 口径（MVP，严格限定）：
-  - **拆股前复权**：原始行情中的拆股跳空由本模块识别后做前复权——以最新价为基准，
-    历史价格除以累计拆股倍数，成交量乘以倍数；**分红不做任何调整**。
-  - 识别规则（三道护栏，缺一不可）：
-      * **价格主判据**：相邻两日收盘价比值 ``r = c[t] / c[t-1]``，在
-        ``n ∈ {2,3,4,5,7,10,15,20,25,30}`` 中取对数空间最近者；相对偏差 ≤
-        :data:`PRICE_TOLERANCE`（6%）；
-      * **OHLC 同比例**：|收盘比 − 开盘比| ≤ :data:`OHLC_SPREAD_TOLERANCE`（0.03 绝对比值差），
-        杀掉开收比值离散的纯暴跌日；
-      * **量能在场**：量比 ≥ :data:`SPLIT_MIN_VOLUME_RATIO`（1.15）才确认；缩量的精确 1/n
-        属旧数据单位断点，不调整、留 WARN；
-      * 同一日期只判定一处拆股；多 n 命中时取偏差最小者；
-      * 未确认 / 未命中的疑似跳空（OHLC 离散、缩量断点、集合外倍数）均记 WARN，
-        四价比值与量比留痕，交人工复核，不强行套用倍数。
-  - 处理顺序：**先全历史识别 + 复权，再切尾部 :data:`TAIL_BARS` 根**；
+  - **候选 → 核验 → 调整** 三段，三段之间不复用同一判据：
+      1. **候选段**（:func:`detect_split_candidates`）：行情侧只产出候选跳空（价格比接近
+         已登记倍数，或放量大跌），**不产生任何价格改动**；
+      2. **核验段**：只有 ``ticker + 除权日 + 倍数`` 在 :mod:`core.market_data.us_corporate_actions`
+         注册表内命中，才算 confirmed；注册表有但源数据无断点 → 记「源站已自行调整」info；
+         注册表有但该日落入源数据缺口 → ``unverifiable_gap`` WARN，不补倍数；
+      3. **调整段**：仅 confirmed 事件做前复权——以最新价为基准，历史价除以累计拆股倍数，
+         成交量乘以倍数；**分红不做任何调整**。
+  - 未通过核验的候选：落在分析窗口（尾部 250 根）内一律 fail-closed 抛错，阻断形态结论；
+    落在窗口外的进 WARN / anomalies 交人工复核，不调整。
+  - 处理顺序：**先全历史候选 + 核验 + 复权，再按回测区间过滤，最后切尾部 :data:`TAIL_BARS` 根**；
     交易日历 / 提前收盘 / 美东日期校验沿用 :mod:`core.market_data.us_calendar`，不另造日历。
-  - 失败（网络 / 空数组 / 字段缺失 / 非数值 / 解析失败）一律抛 :class:`MarketDataError`，
-    fail-closed：不做本地算法兜底，不静默降级。
+  - 失败（网络 / 空数组 / 字段缺失 / 非数值 / 解析失败 / 窗口内未解释断点）一律抛
+    :class:`MarketDataError`，fail-closed：不做本地算法兜底，不静默降级。
 
-元信息：``source="sina"``、``adjust="split_only"``；``split_events`` /
-``unresolved_split_warnings`` 挂在返回的 :class:`MarketDataSeries` 上供溯源与页面展示。
+元信息：``source="sina"``、``adjust``（``split_only`` / ``none``）；``split_events`` /
+``unresolved_split_warnings`` / ``corporate_action_infos`` / ``anomalies`` 挂在返回的
+:class:`MarketDataSeries` 上供溯源与页面展示。
 """
 from __future__ import annotations
 
@@ -38,7 +36,7 @@ import math
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..interfaces import DataProvider, MarketDataError
 from ..types import (
@@ -48,33 +46,36 @@ from ..types import (
 )
 from . import market as M
 from . import us_calendar as uc
+from . import us_corporate_actions as ca
 from .validation import assess_series_quality, normalize_bars
 from .aggregation import aggregate_daily_bars
 
 logger = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------------- 常量
-#: 可识别的拆股倍数集合（用户明确约束，不得擅自扩列；集合外的大跳空走 WARN 边界）
+#: 候选段参考倍数集合（仅用于候选 tie-break；确认倍数以注册表为准，不在此扩列）。
 SPLIT_RATIOS: tuple[int, ...] = (2, 3, 4, 5, 7, 10, 15, 20, 25, 30)
 
-#: 价格主判据相对偏差上限：|r / (1/n) - 1| ≤ 6%。
-#: 实测 AAPL 1987-06-16 r=0.5287 距 1/2 偏差 5.74%，6% 容差方可覆盖；其余已测断点 ≤3.5%。
-PRICE_TOLERANCE = 0.06
+#: 候选段价格容差：收盘比距最近 1/n 的相对偏差 ≤15% 即入候选（核验段另有注册表把关）。
+#: 实测 AAPL 2000-06-21 r=0.5494 距 1/2 偏差 9.94%，放宽候选带以免漏掉真拆股。
+CANDIDATE_PRICE_TOLERANCE = 0.15
 
-#: OHLC 同比例校验上限：|收盘比 − 开盘比| ≤ 0.03（绝对比值差）。拆股当日开/收应同比例下落；
-#: 纯暴跌日开盘与收盘比值离散（实测 2000-09-29 差 0.0904）应被拒；
-#: 真实拆股开收比值差均 ≤0.014（NVDA 2021 为 0.0136）。
-OHLC_SPREAD_TOLERANCE = 0.03
+#: 候选段大跌门槛：收盘比 ≤0.75 视为潜在拆股式跳空候选。
+CANDIDATE_DROP_RATIO = 0.75
 
-#: 量能确认门槛（硬）：量比 ≥ 1.15 才确认拆股。精确 1/n 但缩量（如 2001-01-02 量比 0.72）
-#: 属旧数据单位断点，不调整、留 WARN。1987 量比 1.32、NVDA 2021 量比 2.32 均过线。
-SPLIT_MIN_VOLUME_RATIO = 1.15
-
-#: 未命中 n 的大跳空 WARN 辅助量比门槛：单日收盘跌幅 >60%（r < 0.40）且量比 >1.3。
+#: 候选段放量佐证：收盘跌幅 >60% 且量比 >1.3 也入候选（如 BRK.B 50:1 类集合外倍数）。
 WARN_VOLUME_RATIO = 1.3
-
-#: 未命中 n 的大跳空 WARN 阈值：单日收盘跌幅 >60%（r < 0.40）。
 WARN_DROP_RATIO = 0.40
+
+#: 核验段确认容差：源数据断点比与注册表 1/n 的相对偏差 ≤20% 才认定「源站存在未调整断点」。
+CONFIRMED_RATIO_TOLERANCE = 0.20
+
+#: 「源站已自行调整」判定区间：相邻两日收盘比落在 [0.85, 1.15] 视为无拆股式断点。
+SOURCE_ADJUSTED_RATIO_LO = 0.85
+SOURCE_ADJUSTED_RATIO_HI = 1.15
+
+#: 缺口跨度阈值（天）：注册表日期缺失且前后两根间隔 >30 天，记为落入数据缺口。
+GAP_DAYS = 30
 
 #: 参与分析的尾部根数（与 Core WINDOW 一致）。
 TAIL_BARS = 250
@@ -89,7 +90,7 @@ _HTTP_TIMEOUT = 20
 
 @dataclass(frozen=True)
 class SplitEvent:
-    """一处已识别拆股的判定证据（全历史层，供日志 / 溯源 / 回归断言）。"""
+    """一处经注册表核验确认的拆股（全历史层，供日志 / 溯源 / 回归断言）。"""
 
     date: str
     prev_close: float
@@ -99,7 +100,8 @@ class SplitEvent:
     volume_ratio: Optional[float]
     n: int
     price_deviation: float
-    volume_corroborated: bool
+    source_title: str
+    source_url: str
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -113,11 +115,13 @@ class SplitEvent:
                               if self.volume_ratio is not None else None),
             "n": self.n,
             "price_deviation": round(self.price_deviation, 6),
-            "volume_corroborated": self.volume_corroborated,
+            "registry_verified": True,
+            "source_title": self.source_title,
+            "source_url": self.source_url,
         }
 
 
-# --------------------------------------------------------------------------- 识别 / 复权（纯函数，可单测）
+# --------------------------------------------------------------------------- 候选段（纯函数）
 def _ratio_deviation(r: float, n: int) -> float:
     """价格比值 r 相对 1/n 的相对偏差（≥0）。"""
     target = 1.0 / n
@@ -130,10 +134,9 @@ def _safe_ratio(cur: Optional[float], prev: Optional[float]) -> Optional[float]:
     return cur / prev
 
 
-def _warning(prev: Dict[str, Any], cur: Dict[str, Any],
-             r_o: Optional[float], r_h: Optional[float], r_l: Optional[float],
-             r_c: float, vr: Optional[float], best_n: int, dev: float,
-             reason: str) -> Dict[str, Any]:
+def _candidate(prev: Dict[str, Any], cur: Dict[str, Any],
+               r_o: Optional[float], r_h: Optional[float], r_l: Optional[float],
+               r_c: float, vr: Optional[float], best_n: int, dev: float) -> Dict[str, Any]:
     return {
         "date": cur["date"],
         "prev_open": round(prev.get("open") or 0.0, 4),
@@ -151,29 +154,24 @@ def _warning(prev: Dict[str, Any], cur: Dict[str, Any],
         "volume_ratio": round(vr, 4) if vr is not None else None,
         "candidate_n": best_n,
         "price_deviation": round(dev, 6),
-        "reason": reason,
     }
 
 
-def detect_splits(rows: List[Dict[str, Any]]) -> tuple[List[SplitEvent], List[Dict[str, Any]]]:
-    """在（已升序、去重的）原始 OHLCV 序列上识别拆股大跳空。
+def detect_split_candidates(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """候选段：在（已升序、去重的）原始 OHLCV 序列上找出疑似拆股跳空。
 
-    三道护栏（缺一不可，按顺序判定）：
-      1. **价格主判据**：收盘比 ``r_c`` 与 1/n 相对偏差 ≤ :data:`PRICE_TOLERANCE`；
-      2. **OHLC 同比例**：|收盘比 / 开盘比 − 1| ≤ :data:`OHLC_SPREAD_TOLERANCE`，
-         杀掉开收比值离散的纯暴跌日；
-      3. **量能在场**：量比 ≥ :data:`SPLIT_MIN_VOLUME_RATIO` 才确认；缩量的精确 1/n
-         属旧数据单位断点，不调整、留 ``low_volume_unconfirmed`` WARN。
+    候选条件（任一满足即入候选，**不做任何价格改动**）：
+      - 收盘比距最近 1/n 的相对偏差 ≤ :data:`CANDIDATE_PRICE_TOLERANCE`；
+      - 放量大跌：收盘比 < :data:`WARN_DROP_RATIO` 且量比 > :data:`WARN_VOLUME_RATIO`；
+      - 收盘比 ≤ :data:`CANDIDATE_DROP_RATIO` 的显著跳空。
 
     Args:
         rows: 每行含 ``date / open / high / low / close / volume``，数值为 float。
 
     Returns:
-        ``(events, warnings)``：``events`` 为确认拆股；``warnings`` 为未确认 / 未命中
-        的疑似跳空（均不调整，四价比值留痕供人工复核）。
+        候选列表（按日期升序），四价比值与量比留痕，供核验段比对注册表。
     """
-    events: List[SplitEvent] = []
-    warnings: List[Dict[str, Any]] = []
+    candidates: List[Dict[str, Any]] = []
 
     for i in range(1, len(rows)):
         prev, cur = rows[i - 1], rows[i]
@@ -187,40 +185,128 @@ def detect_splits(rows: List[Dict[str, Any]]) -> tuple[List[SplitEvent], List[Di
         pv, cv = prev["volume"], cur["volume"]
         vr: Optional[float] = (cv / pv) if (pv is not None and pv > 0 and cv is not None) else None
 
-        # 多 n 命中：对数空间取最近者（等价于相对偏差最小者）。
         best_n = min(SPLIT_RATIOS, key=lambda n: abs(math.log(r_c * n)))
         dev = _ratio_deviation(r_c, best_n)
 
-        ohlc_ok = True
-        if r_o is not None:
-            ohlc_ok = abs(r_c - r_o) <= OHLC_SPREAD_TOLERANCE
-        vol_ok = vr is not None and vr >= SPLIT_MIN_VOLUME_RATIO
+        price_near = dev <= CANDIDATE_PRICE_TOLERANCE
+        volume_anomaly = r_c < WARN_DROP_RATIO and vr is not None and vr > WARN_VOLUME_RATIO
+        big_drop = r_c <= CANDIDATE_DROP_RATIO
+        if not (price_near or volume_anomaly or big_drop):
+            continue
 
-        if dev <= PRICE_TOLERANCE:
-            if not ohlc_ok:
-                # 开盘 / 收盘比值离散：暴跌而非拆股（实测 2000-09-29）。
-                warnings.append(_warning(prev, cur, r_o, r_h, r_l, r_c, vr,
-                                         best_n, dev, "ohlc_proportionality_failed"))
-            elif not vol_ok:
-                # 价格命中但缩量：旧数据单位断点，不调整（实测 2001-01-02）。
-                warnings.append(_warning(prev, cur, r_o, r_h, r_l, r_c, vr,
-                                         best_n, dev, "low_volume_unconfirmed"))
-            else:
-                events.append(SplitEvent(
-                    date=cur["date"], prev_close=pc, close=cc,
-                    price_ratio=r_c, open_ratio=r_o, volume_ratio=vr, n=best_n,
-                    price_deviation=dev, volume_corroborated=bool(vol_ok),
-                ))
-        elif r_c < WARN_DROP_RATIO and vr is not None and vr > WARN_VOLUME_RATIO:
-            # 大跳空但倍数不在已登记集合内（如 BRK.B 2010-01-21 50:1）：WARN 留痕，不强行调整。
-            warnings.append(_warning(prev, cur, r_o, r_h, r_l, r_c, vr,
-                                     best_n, dev, "large_drop_unmatched_split_ratio"))
+        candidates.append(_candidate(prev, cur, r_o, r_h, r_l, r_c, vr, best_n, dev))
 
-    return events, warnings
+    return candidates
 
 
+# --------------------------------------------------------------------------- 核验段（纯函数）
+def verify_actions(
+    rows: List[Dict[str, Any]], ticker: str,
+) -> Tuple[List[SplitEvent], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """核验段：候选与公司行动注册表逐条比对，产出 confirmed 事件 / WARN / info。
+
+    Returns:
+        ``(events, warnings, infos)``：
+        - ``events``：注册表命中且源数据存在未调整断点的 confirmed 拆股；
+        - ``warnings``：``unverifiable_gap``（注册表有、源数据缺口）、
+          ``registry_ratio_mismatch``（注册表有但断点比对不上）、
+          ``unverified_candidate``（候选未命中注册表）；
+        - ``infos``：``source_pre_adjusted``（注册表有、源站已自行调整，无断点）。
+    """
+    events: List[SplitEvent] = []
+    warnings: List[Dict[str, Any]] = []
+    infos: List[Dict[str, Any]] = []
+
+    by_date: Dict[str, Dict[str, Any]] = {r["date"]: r for r in rows}
+    prev_by_date: Dict[str, Dict[str, Any]] = {}
+    for i, r in enumerate(rows):
+        if i > 0:
+            prev_by_date[r["date"]] = rows[i - 1]
+
+    candidates = detect_split_candidates(rows)
+    candidate_dates = {c["date"] for c in candidates}
+
+    history_first = rows[0]["date"] if rows else None
+    history_last = rows[-1]["date"] if rows else None
+
+    for action in ca.actions_for(ticker):
+        # 注册表日期早于 / 晚于本次观察区间：不判定为缺口（多为截断窗口外的历史条目）。
+        if history_first and (action.ex_date < history_first or action.ex_date > history_last):
+            continue
+        cur = by_date.get(action.ex_date)
+        if cur is None:
+            # 注册表日期缺失：判定是否落入源数据缺口。
+            prev_row = next((r for r in reversed(rows) if r["date"] < action.ex_date), None)
+            next_row = next((r for r in rows if r["date"] > action.ex_date), None)
+            gap_days: Optional[int] = None
+            if prev_row and next_row:
+                gap_days = (datetime.fromisoformat(next_row["date"])
+                            - datetime.fromisoformat(prev_row["date"])).days
+            warnings.append({
+                "date": action.ex_date,
+                "reason": "unverifiable_gap",
+                "registry": action.to_dict(),
+                "gap_prev_date": prev_row["date"] if prev_row else None,
+                "gap_next_date": next_row["date"] if next_row else None,
+                "gap_days": gap_days,
+                "note": "注册表有该拆股但源数据无该日行情（缺口内），不补乘倍数",
+            })
+            continue
+
+        prev = prev_by_date.get(action.ex_date)
+        if prev is None:
+            warnings.append({
+                "date": action.ex_date, "reason": "unverifiable_gap",
+                "registry": action.to_dict(),
+                "note": "注册表日期无前一交易日可比对",
+            })
+            continue
+
+        ratio = cur["close"] / prev["close"]
+        if SOURCE_ADJUSTED_RATIO_LO <= ratio <= SOURCE_ADJUSTED_RATIO_HI:
+            # 注册表有该拆股，但源数据相邻两日无断点：源站已自行调整，不动价格。
+            infos.append({
+                "date": action.ex_date,
+                "reason": "source_pre_adjusted",
+                "registry": action.to_dict(),
+                "price_ratio": round(ratio, 6),
+                "note": "源站已按该拆股调整，行情连续，未再复权",
+            })
+            continue
+
+        dev_reg = _ratio_deviation(ratio, action.ratio_n)
+        if dev_reg <= CONFIRMED_RATIO_TOLERANCE:
+            r_o = _safe_ratio(cur.get("open"), prev.get("open"))
+            vr: Optional[float] = None
+            if prev.get("volume") and cur.get("volume") is not None:
+                vr = cur["volume"] / prev["volume"]
+            events.append(SplitEvent(
+                date=action.ex_date, prev_close=prev["close"], close=cur["close"],
+                price_ratio=ratio, open_ratio=r_o, volume_ratio=vr,
+                n=action.ratio_n, price_deviation=dev_reg,
+                source_title=action.source_title, source_url=action.source_url,
+            ))
+        else:
+            warnings.append({
+                "date": action.ex_date,
+                "reason": "registry_ratio_mismatch",
+                "registry": action.to_dict(),
+                "price_ratio": round(ratio, 6),
+                "price_deviation": round(dev_reg, 6),
+                "note": "注册表倍数与源数据断点比对不上，未调整",
+            })
+
+    # 候选未命中注册表：未解释断点。
+    for c in candidates:
+        if ca.find_action(ticker, c["date"]) is None:
+            warnings.append({**c, "reason": "unverified_candidate"})
+
+    return events, warnings, infos
+
+
+# --------------------------------------------------------------------------- 调整段
 def apply_split_forward_adjustment(
-    bars: List[MarketDataBar], events: List[SplitEvent]
+    bars: List[MarketDataBar], events: List[SplitEvent],
 ) -> List[MarketDataBar]:
     """对全历史日线做拆股前复权（最新价为基准）。
 
@@ -278,7 +364,7 @@ def _parse_record(rec: Dict[str, Any], symbol: str) -> Dict[str, float]:
         raise MarketDataError(f"新浪 {symbol} 返回条目不是对象：{rec!r}")
     day = rec.get("d")
     if not day or not isinstance(day, str):
-        raise MarketDataError(f"新浪 {symbol} 条目缺少日期字段 d：{rec!r}")
+        raise MarketDataError(f"新浪 {symbol} 条目缺少字段 d：{rec!r}")
     out: Dict[str, Any] = {"date": day}
     for field_name, key in (("open", "o"), ("high", "h"), ("low", "l"),
                            ("close", "c"), ("volume", "v")):
@@ -300,11 +386,13 @@ def _parse_record(rec: Dict[str, Any], symbol: str) -> Dict[str, float]:
 
 
 class SinaUSDataProvider(DataProvider):
-    """新浪美股数据源：拆股前复权，分红未调整。"""
+    """新浪美股数据源：qfq 时仅拆股前复权，分红未调整；none 时返回原始行情。"""
 
     SOURCE = DataSourceType.SINA
-    #: 复权口径标识：只做拆股调整，不做分红 / 股息复权。
+    #: qfq 口径标识：只做拆股调整，不做分红 / 股息复权。
     ADJUSTMENT_LABEL = "split_only"
+    #: none 口径标识：不复权。
+    RAW_LABEL = "none"
 
     # -------------------------------------------------- 公共入口
     def fetch_klines(
@@ -313,13 +401,13 @@ class SinaUSDataProvider(DataProvider):
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         frequency: FrequencyType = FrequencyType.DAILY,
-        adjustment: AdjustmentType = AdjustmentType.NONE,
+        adjustment: AdjustmentType = AdjustmentType.FORWARD,
     ) -> MarketDataSeries:
         if not M.is_us_symbol(symbol):
             raise MarketDataError(
                 f"SinaUSDataProvider 仅服务美股 us 前缀 symbol，收到 {symbol!r}")
         if frequency in (FrequencyType.WEEKLY, FrequencyType.MONTHLY):
-            daily = self._fetch_daily(symbol, start_date, end_date)
+            daily = self._fetch_daily(symbol, start_date, end_date, adjustment)
             bars = aggregate_daily_bars(daily.bars, frequency)
             series = MarketDataSeries(
                 symbol=symbol, name=daily.name, frequency=frequency,
@@ -328,7 +416,7 @@ class SinaUSDataProvider(DataProvider):
             series.quality_report = self.validate_data(series)
             self._copy_meta(daily, series)
             return series
-        return self._fetch_daily(symbol, start_date, end_date)
+        return self._fetch_daily(symbol, start_date, end_date, adjustment)
 
     # -------------------------------------------------- 日线取数
     def _fetch_daily(
@@ -336,6 +424,7 @@ class SinaUSDataProvider(DataProvider):
         symbol: str,
         start_date: Optional[str],
         end_date: Optional[str],
+        adjustment: AdjustmentType,
     ) -> MarketDataSeries:
         ticker = M.normalize_us_ticker(symbol[2:])
         url = _SINA_DAILY_URL.format(ticker=ticker)
@@ -357,8 +446,9 @@ class SinaUSDataProvider(DataProvider):
         provenance = DataProvenance(
             source=self.SOURCE, url=url, fetched_at=fetched_at,
             raw_payload_hash=raw_hash,
-            adjustment_applied=AdjustmentType.FORWARD,
-            quality_flag=DataQualityFlag.ADJUSTED,
+            adjustment_applied=adjustment,
+            quality_flag=(DataQualityFlag.ADJUSTED
+                          if adjustment != AdjustmentType.NONE else DataQualityFlag.OK),
         )
 
         # 先解析全历史（日期过滤放到识别 / 复权之后，避免早期拆股被截掉）。
@@ -377,33 +467,42 @@ class SinaUSDataProvider(DataProvider):
         # 确定性去重 + 强制升序（重复日期保留最后一根）。
         bars, _ = normalize_bars(bars)
 
-        # 1) 全历史识别拆股 / 未命中大跳空；2) 全历史前复权；
-        # 3) 日期过滤（回测 as_of）；4) 再切尾部 250 根。
-        rows_for_detect = [
-            {"date": b.date, "open": b.open, "high": b.high, "low": b.low,
-             "close": b.close, "volume": b.volume}
-            for b in bars
-        ]
-        events, warnings = detect_splits(rows_for_detect)
-        for ev in events:
-            logger.info(
-                "sina-us split %s %s: close %.2f->%.2f ratio=%.4f n=%d "
-                "price_dev=%.4f vol_ratio=%s corroboration=%s",
-                symbol, ev.date, ev.prev_close, ev.close, ev.price_ratio, ev.n,
-                ev.price_deviation,
-                (f"{ev.volume_ratio:.2f}" if ev.volume_ratio is not None else "n/a"),
-                ev.volume_corroborated,
-            )
-        for warn in warnings:
-            logger.warning(
-                "sina-us unresolved split %s %s: reason=%s close %.2f->%.2f "
-                "ratio=%.4f vol_ratio=%s — 未做调整，请人工复核",
-                symbol, warn["date"], warn["reason"],
-                warn["prev_close"], warn["close"], warn["price_ratio"],
-                (f"{warn['volume_ratio']:.2f}" if warn["volume_ratio"] is not None else "n/a"),
-            )
+        events: List[SplitEvent] = []
+        warnings: List[Dict[str, Any]] = []
+        infos: List[Dict[str, Any]] = []
+        adjusted_bars: List[MarketDataBar]
 
-        adjusted_bars = apply_split_forward_adjustment(bars, events)
+        if adjustment == AdjustmentType.NONE:
+            # 用户显式请求不复权：保留新浪原始行情，不做拆股核验与调整。
+            adjusted_bars = list(bars)
+            series_label = self.RAW_LABEL
+            note = "不复权（原始行情，含拆股跳空与分红）"
+        else:
+            # 1) 全历史候选 → 注册表核验；2) 仅 confirmed 事件全历史前复权。
+            rows_for_detect = [
+                {"date": b.date, "open": b.open, "high": b.high, "low": b.low,
+                 "close": b.close, "volume": b.volume}
+                for b in bars
+            ]
+            events, warnings, infos = verify_actions(rows_for_detect, ticker)
+            for ev in events:
+                logger.info(
+                    "sina-us verified split %s %s: close %.2f->%.2f ratio=%.4f n=%d "
+                    "price_dev=%.4f source=%s",
+                    symbol, ev.date, ev.prev_close, ev.close, ev.price_ratio, ev.n,
+                    ev.price_deviation, ev.source_title,
+                )
+            for w in warnings:
+                logger.warning(
+                    "sina-us unresolved %s %s: reason=%s %s",
+                    symbol, w["date"], w["reason"],
+                    w.get("note", "未做调整，请人工复核"),
+                )
+            adjusted_bars = apply_split_forward_adjustment(bars, events)
+            series_label = self.ADJUSTMENT_LABEL
+            note = "拆股已调整、分红未调整"
+
+        # 3) 回测区间过滤（起点 / 截止日）；4) 再切尾部 250 根。
         if start_date:
             adjusted_bars = [b for b in adjusted_bars if b.date >= start_date]
         if end_date:
@@ -412,17 +511,34 @@ class SinaUSDataProvider(DataProvider):
             raise MarketDataError(f"日期过滤后无 K 线：{symbol}")
         adjusted_bars = adjusted_bars[-TAIL_BARS:]
 
+        # 窗口内未解释断点：fail-closed，阻断形态结论输出；窗口外留 WARN / anomaly。
+        final_dates = {b.date for b in adjusted_bars}
+        in_window = [w for w in warnings if w["date"] in final_dates]
+        if in_window:
+            details = "; ".join(
+                f"{w['date']}({w['reason']})" for w in in_window)
+            raise MarketDataError(
+                f"{symbol} 分析窗口内存在未核验拆股断点：{details}；fail-closed，不出形态结论")
+
         cal_id = uc.derive_us_calendar_id(ticker)
         series = MarketDataSeries(
             symbol=symbol, name=ticker, frequency=FrequencyType.DAILY,
-            adjustment=AdjustmentType.FORWARD, trading_calendar=cal_id,
+            adjustment=adjustment, trading_calendar=cal_id,
             source=self.SOURCE, fetched_at=fetched_at, bars=adjusted_bars)
         series.quality_report = self.validate_data(series)
 
         series.split_events = [e.to_dict() for e in events]
         series.unresolved_split_warnings = warnings
-        series.adjustment_label = self.ADJUSTMENT_LABEL
-        series.adjustment_note = "拆股已调整、分红未调整"
+        series.corporate_action_infos = infos
+        series.anomalies = list(warnings)
+        series.adjustment_label = series_label
+        series.adjustment_note = note
+        series.fetch_range = {
+            "first": bars[0].date,
+            "last": bars[-1].date,
+            "requested_start": start_date,
+            "requested_end": end_date,
+        }
         return series
 
     # -------------------------------------------------- 质量 / 兼容接口
@@ -453,6 +569,7 @@ class SinaUSDataProvider(DataProvider):
     def _copy_meta(src: MarketDataSeries, dst: MarketDataSeries) -> None:
         """周 / 月线聚合时把拆股元信息从日线系列拷贝过去。"""
         for attr in ("split_events", "unresolved_split_warnings",
-                     "adjustment_label", "adjustment_note"):
+                     "corporate_action_infos", "anomalies",
+                     "adjustment_label", "adjustment_note", "fetch_range"):
             if hasattr(src, attr):
                 setattr(dst, attr, getattr(src, attr))

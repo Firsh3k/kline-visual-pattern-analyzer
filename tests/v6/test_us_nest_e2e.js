@@ -141,6 +141,42 @@ function nameOf(p, id) { const all = [...(p.x.PATTERNS || []), ...(p.x.BEAR_PATT
       });
     }
 
+    console.log('二·补、adjustment 经 HTTP 绑定 / 校验 / 透传；asOf 端到端生效');
+    await test('adjustment=none → 200，adjust=none、split/dividends 均未调整', async () => {
+      const r = await get(port, '/api/analyze/AAPL?adjustment=none');
+      assert.strictEqual(r.status, 200, `HTTP ${r.status}: ${r.body.slice(0, 200)}`);
+      const prov = json(r).input.provenance;
+      assert.strictEqual(prov.adjustment, 'none');
+      assert.strictEqual(prov.adjust, 'none');
+      assert.strictEqual(prov.split_adjusted, false);
+      assert.strictEqual(prov.dividends_adjusted, false);
+    });
+    await test('adjustment=bogus → 400，明确报错、不静默丢弃为 qfq', async () => {
+      const r = await get(port, '/api/analyze/AAPL?adjustment=bogus');
+      assert.strictEqual(r.status, 400, r.body);
+      const body = json(r);
+      assert.ok(/qfq|none/i.test(body.message || r.body), '错误信息应说明仅接受 qfq/none');
+    });
+    await test('缺省 adjustment → 请求 qfq，拆分口径生效（split_adjusted=true）', async () => {
+      const r = await get(port, '/api/analyze/AAPL');
+      assert.strictEqual(r.status, 200, r.body);
+      const prov = json(r).input.provenance;
+      assert.strictEqual(prov.adjustment, 'qfq');
+      assert.strictEqual(prov.split_adjusted, true);
+    });
+    await test('asOf 经 HTTP 端到端生效：请求日期回传、末根 ≤ asOf、根数随截断', async () => {
+      const r = await get(port, '/api/analyze/AAPL?asOf=2026-06-30');
+      assert.strictEqual(r.status, 200, r.body);
+      const doc = json(r);
+      assert.strictEqual(doc.request.as_of, '2026-06-30');
+      assert.ok(doc.input.last_date <= '2026-06-30', `last_date ${doc.input.last_date} 未被 asOf 截断`);
+      assert.ok(doc.input.bar_count <= 250, `bar_count=${doc.input.bar_count}`);
+    });
+    await test('未来 asOf → 400（取行情前拒绝）', async () => {
+      const r = await get(port, '/api/analyze/AAPL?asOf=2030-01-01');
+      assert.strictEqual(r.status, 400, r.body);
+    });
+
     console.log('三、页面 doAnalyze 渲染 == 真实 Nest API 信号');
     for (const ticker of ['AAPL', 'NVDA']) {
       await test(`${ticker}：页面主导形态/分数/确认来自真实 API`, async () => {

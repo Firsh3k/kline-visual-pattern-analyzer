@@ -225,12 +225,12 @@ export class StockAnalysisService implements OnModuleInit {
     });
   }
 
-  async analyzeStock(code: string, asOf?: string): Promise<Record<string, unknown>> {
+  async analyzeStock(code: string, asOf?: string, adjustment?: 'qfq' | 'none'): Promise<Record<string, unknown>> {
     this.validateCode(code);
     if (!this.pythonBinary) {
       throw new Error('无可用的Python分析后端');
     }
-    const data = await this.callPythonLocal(code, { asOf });
+    const data = await this.callPythonLocal(code, { asOf, adjustment });
     return { ...data, run_mode: 'local' };
   }
 

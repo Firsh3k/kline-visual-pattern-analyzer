@@ -90,6 +90,25 @@ class TestCandidateSegment:
         assert abs(ev.volume_ratio - 0.9765) < 1e-3
         assert warns == [] and infos == []
 
+    def test_aapl_20000621_open_and_close_provenance_split(self):
+        # 2000-06-21：2:1 拆股当天还有真实暴涨。复权正确性只看开盘口径；收盘口径 >6% 是当日
+        # 真实涨幅，不是复权错误。原始样本（新浪核实）：06-20 收 101.25；06-21 开 50.50、收 55.63。
+        rows = _rows([
+            ("2000-06-20", 101.25, 17_922_000, 98.50, 103.94, 98.37),
+            ("2000-06-21", 55.63, 17_500_000, 50.50, 56.94, 50.31),
+        ])
+        events, warns, infos = SU.verify_actions(rows, "AAPL")
+        assert len(events) == 1
+        ev = events[0]
+        assert ev.n == 2
+        # 开盘口径：复权后前收 50.625，open 50.50 → 偏差约 0.25% <2%（复权正确）。
+        assert ev.open_based_gap() is not None
+        assert ev.open_based_gap() <= 0.02
+        # 收盘口径：复权后前收 50.625，收 55.63 → +9.89% >6%（当日真实涨幅，不得据此判复权错误）。
+        assert ev.close_based_gap() > 0.06
+        # 对照：open→close 当日真实涨幅 +10.16%。
+        assert abs(55.63 / 50.50 - 1.1016) < 1e-3
+
 
 # ---------------------------------------------------------------- 核验段
 class TestVerifyActions:
@@ -537,16 +556,14 @@ class TestSinaUSLiveSmoke:
         assert series.split_events[0]["date"] == "2010-01-21"
         assert series.split_events[0]["n"] == 50
 
-    def test_confirmed_breakpoints_adjusted_gap_under_6pct(self):
-        # 调整后各 confirmed 断点日收盘环比仍 <6%，不许退化出拆股式跳空。
+    def test_confirmed_breakpoints_open_based_continuity(self):
+        # 连续性判据（开盘口径）：复权后前收 = close[t-1]/n，事件日开盘不变，
+        # 连续性比值 = n·(open[t]/close[t-1])，绝对偏差 ≤2%。
+        # 拆股的签名是“开盘跳到前收的 1/n”；收盘日环比混入当日真实涨跌
+        # （如 AAPL 2000-06-21 当日 +10.16%），不能作为复权正确性判据。
         for ticker in ("AAPL", "NVDA", "BRK.B"):
             series = SU.SinaUSDataProvider().fetch_klines(f"us{ticker}")
-            by_date = {b.date: b.close for b in series.bars}
-            dates = [b.date for b in series.bars]
             for ev in series.split_events:
-                if ev["date"] not in by_date:
-                    continue  # 事件日在窗口外，跳过日环比断言
-                idx = dates.index(ev["date"])
-                prev_close = series.bars[idx - 1].close
-                gap = abs(by_date[ev["date"]] - prev_close) / prev_close
-                assert gap < 0.06, f"{ticker} {ev['date']} 调整后日环比 {gap:.4f} ≥6%"
+                assert ev["open_to_prev_close"] is not None, f"{ticker} {ev['date']} 缺开盘口径比值"
+                open_gap = abs(ev["n"] * ev["open_to_prev_close"] - 1.0)
+                assert open_gap <= 0.02, f"{ticker} {ev['date']} 开盘口径偏差 {open_gap:.4f} >2%"

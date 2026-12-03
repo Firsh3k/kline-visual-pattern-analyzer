@@ -30,7 +30,7 @@ function compileTs(file, requireMap) {
 const dataMod = compileTs('us-exchange-map.data.ts', {});
 const pureMod = compileTs('stock-analysis.pure.ts', { './us-exchange-map.data': dataMod });
 const {
-  assertAsOf, buildBatchItem, todayShanghai, todayNewYork, marketOfCode, SIGNAL_RULE_VERSION,
+  assertAsOf, assertAdjustment, buildBatchItem, todayShanghai, todayNewYork, marketOfCode, SIGNAL_RULE_VERSION,
   normalizeCode, assertCode, assertSupportedCode, isRegisteredCode, chunkCodes,
   InvalidRequestError, UnsupportedCodeError,
 } = pureMod;
@@ -80,6 +80,22 @@ test('marketOfCode 区分美股 / A 股', () => {
   assert.strictEqual(marketOfCode('BRK.B'), 'us');
   assert.strictEqual(marketOfCode('600519'), 'cn');
   assert.strictEqual(marketOfCode('002436'), 'cn');
+});
+
+console.log('adjustment 口径：仅 qfq / none，缺省 qfq，非法值 400（不静默丢弃）');
+test('缺省 / 空串 → qfq；qfq / none 原样通过', () => {
+  assert.strictEqual(assertAdjustment(undefined), 'qfq');
+  assert.strictEqual(assertAdjustment(''), 'qfq');
+  assert.strictEqual(assertAdjustment(null), 'qfq');
+  assert.strictEqual(assertAdjustment('qfq'), 'qfq');
+  assert.strictEqual(assertAdjustment('none'), 'none');
+});
+test('非法 adjustment 抛 InvalidRequestError（400 / INVALID_CODE）', () => {
+  let e = null;
+  try { assertAdjustment('bogus'); } catch (err) { e = err; }
+  assert.ok(e, '应抛错');
+  assert.ok(/只能是 qfq 或 none/.test(e.message));
+  assert.strictEqual(e.errorCode, 'INVALID_CODE');
 });
 
 console.log('FIR-48：双市场代码口径（归一化 / 格式 / 已登记 / 分批）');

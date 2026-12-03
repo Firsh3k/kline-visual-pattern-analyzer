@@ -70,6 +70,13 @@ export function assertAsOf(asOf: string | undefined | null, now: Date = new Date
   return asOf;
 }
 
+/** 复权口径校验；undefined / 空串 = 默认 qfq；只接受 qfq / none，其它值抛 InvalidRequestError（不静默丢弃）。 */
+export function assertAdjustment(adjustment: string | undefined | null): 'qfq' | 'none' {
+  if (adjustment === undefined || adjustment === null || adjustment === '') return 'qfq';
+  if (adjustment === 'qfq' || adjustment === 'none') return adjustment;
+  throw new InvalidRequestError(`adjustment 只能是 qfq 或 none：${JSON.stringify(adjustment)}`);
+}
+
 /**
  * 证券代码校验：A 股 6 位数字；美股 1-6 位字母（可带点后缀，如 BRK.B）。
  * 与 Python core.market_data.market 识别口径对齐；非法抛 InvalidRequestError（fail-closed）。

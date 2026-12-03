@@ -102,6 +102,20 @@ class SplitEvent:
     price_deviation: float
     source_title: str
     source_url: str
+    open_to_prev_close: Optional[float] = None
+
+    def open_based_gap(self) -> Optional[float]:
+        """开盘口径连续性偏差（复权后）：拆股后前收 ÷ n，事件日开盘不变，
+        连续性比值 = n · (open[t] / close[t-1])，相对 1 的绝对偏差（≥0）。
+        拆股的签名是“开盘跳到前收的 1/n”，不能用收盘日环比判连续（收盘混入当日真实涨跌）。"""
+        if self.open_to_prev_close is None:
+            return None
+        return abs(self.n * self.open_to_prev_close - 1.0)
+
+    def close_based_gap(self) -> float:
+        """收盘口径偏差（复权后）：n · price_ratio 相对 1 的偏差。仅用于对照当日真实涨幅，
+        不得作为复权正确性判据。"""
+        return abs(self.n * self.price_ratio - 1.0)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -111,6 +125,8 @@ class SplitEvent:
             "price_ratio": round(self.price_ratio, 6),
             "open_ratio": (round(self.open_ratio, 6)
                            if self.open_ratio is not None else None),
+            "open_to_prev_close": (round(self.open_to_prev_close, 6)
+                                   if self.open_to_prev_close is not None else None),
             "volume_ratio": (round(self.volume_ratio, 4)
                               if self.volume_ratio is not None else None),
             "n": self.n,
@@ -277,12 +293,14 @@ def verify_actions(
         dev_reg = _ratio_deviation(ratio, action.ratio_n)
         if dev_reg <= CONFIRMED_RATIO_TOLERANCE:
             r_o = _safe_ratio(cur.get("open"), prev.get("open"))
+            r_o2pc = _safe_ratio(cur.get("open"), prev.get("close"))
             vr: Optional[float] = None
             if prev.get("volume") and cur.get("volume") is not None:
                 vr = cur["volume"] / prev["volume"]
             events.append(SplitEvent(
                 date=action.ex_date, prev_close=prev["close"], close=cur["close"],
-                price_ratio=ratio, open_ratio=r_o, volume_ratio=vr,
+                price_ratio=ratio, open_ratio=r_o, open_to_prev_close=r_o2pc,
+                volume_ratio=vr,
                 n=action.ratio_n, price_deviation=dev_reg,
                 source_title=action.source_title, source_url=action.source_url,
             ))

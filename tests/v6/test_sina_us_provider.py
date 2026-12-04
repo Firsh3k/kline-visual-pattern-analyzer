@@ -369,8 +369,11 @@ class TestSinaUSProvider:
         assert series.trading_calendar == "NYSE"
 
     def test_tail_250_slice(self, monkeypatch):
-        records = [_record(f"2025-{ (i//30)+1:02d}-{(i%30)+1:02d}", 100 + i, 101 + i,
-                           99 + i, 100 + i, 1_000_000) for i in range(300)]
+        from datetime import date, timedelta
+        records = []
+        for i in range(300):
+            d = (date(2025, 1, 1) + timedelta(days=i)).isoformat()
+            records.append(_record(d, 100 + i, 101 + i, 99 + i, 100 + i, 1_000_000))
         p = _provider(monkeypatch, lambda url, timeout=20: _payload(records))
         series = p.fetch_klines("usAAPL")
         assert len(series.bars) == 250
@@ -391,6 +394,105 @@ class TestSinaUSProvider:
         p = _provider(monkeypatch, lambda url, timeout=20: _payload(records))
         with pytest.raises(MarketDataError, match="未核验拆股断点"):
             p.fetch_klines("usAAPL")
+
+    def test_registry_gap_day_inside_window_fail_closed(self, monkeypatch):
+        # BUG-1：注册表已核验的拆股日（2020-08-31）源数据缺这天，且落在窗口 [08-28, 09-01] 内
+        # → 按日期范围判定阻断，错误信息带该日期；不出形态结论。
+        records = [
+            _record("2020-08-28", 499.23, 500.0, 498.0, 499.23, 11_000_000),
+            _record("2020-09-01", 130.04, 131.0, 129.0, 130.04, 53_000_000),
+        ]
+        p = _provider(monkeypatch, lambda url, timeout=20: _payload(records))
+        with pytest.raises(MarketDataError, match="2020-08-31") as exc:
+            p.fetch_klines("usAAPL", end_date="2020-09-01")
+        assert "窗口" in str(exc.value)
+
+    def test_registry_gap_day_outside_window_not_blocked(self, monkeypatch):
+        # BUG-1 防误杀：同一缺口日落在尾部 250 根窗口之外 → 正常出结论、250 根、形态不阻断。
+        from datetime import date, timedelta
+        old = [
+            _record("2020-08-28", 499.23, 500.0, 498.0, 499.23, 11_000_000),
+            _record("2020-09-01", 130.04, 131.0, 129.0, 130.04, 53_000_000),
+        ]
+        recent = []
+        d = date(2026, 11, 25)
+        while len(recent) < 252:
+            if d.weekday() < 5:
+                recent.append(_record(d.isoformat(), 100.0, 101.0, 99.0, 100.0, 1_000_000))
+            d -= timedelta(days=1)
+        recent.reverse()
+        p = _provider(monkeypatch, lambda url, timeout=20: _payload(old + recent))
+        series = p.fetch_klines("usAAPL")
+        assert len(series.bars) == 250
+        # 缺口日在窗口起点之前，未被阻断。
+        assert series.bars[0].date > "2020-09-01"
+        gap_warn = next(w for w in series.unresolved_split_warnings if w["date"] == "2020-08-31")
+        assert gap_warn["reason"] == "unverifiable_gap"
+
+    def test_window_spans_data_gap_fail_closed(self, monkeypatch):
+        # BUG-1：窗口内相邻两根间隔 >20 个自然日（跨过源数据洞）→ 同样 fail-closed。
+        records = [
+            _record("2026-10-01", 100.0, 101.0, 99.0, 100.0, 1_000_000),
+            _record("2026-11-01", 101.0, 102.0, 100.0, 101.0, 1_000_000),
+        ]
+        p = _provider(monkeypatch, lambda url, timeout=20: _payload(records))
+        with pytest.raises(MarketDataError, match="跨源数据缺口"):
+            p.fetch_klines("usAAPL")
+
+    def test_future_split_does_not_rewrite_prior_backtest(self, monkeypatch):
+        # BUG-2：as_of=2024-06-07 时，2024-06-10 的 10:1 拆股不得进入复权因子。
+        # A（数据只到 06-07）与 B（追加 06-10 拆股日）的 K 线 / 末根收盘 / data_hash /
+        # result_sha256 / 形态分数必须完全一致。
+        from core import analysis as AN
+        from core.market_data import us_calendar as uc
+
+        days = uc.get_trading_days("2023-01-01", "2024-06-07")[-250:]
+        base = [_record(d, 1200.0, 1201.0, 1199.0, 1200.0, 1_000_000) for d in days]
+        extra = _record("2024-06-10", 121.79, 122.0, 120.0, 121.79, 7_620_000)
+
+        pA = _provider(monkeypatch, lambda url, timeout=20: _payload(base))
+        sA = pA.fetch_klines("usNVDA", start_date="2023-01-01", end_date="2024-06-07")
+        pB = _provider(monkeypatch, lambda url, timeout=20: _payload(base + [extra]))
+        sB = pB.fetch_klines("usNVDA", start_date="2023-01-01", end_date="2024-06-07")
+
+        def tuples(s):
+            return [(b.date, b.open, b.high, b.low, b.close, b.volume) for b in s.bars]
+
+        assert tuples(sA) == tuples(sB)
+        # 历史价没有被未来 10:1 除下去（末根仍是 1200.0，而非 120.0）。
+        assert sA.bars[-1].close == pytest.approx(1200.0)
+        assert sB.bars[-1].close == pytest.approx(1200.0)
+
+        def rows(s):
+            return [{"day": b.date, "open": b.open, "high": b.high, "low": b.low,
+                      "close": b.close, "volume": b.volume} for b in s.bars]
+
+        rA, rB = rows(sA), rows(sB)
+        assert AN.data_hash(rA) == AN.data_hash(rB)
+        dA = AN.analyze("NVDA", rA, adjustment="qfq",
+                        provenance={"source": "sina"}, as_of="2024-06-07")
+        dB = AN.analyze("NVDA", rB, adjustment="qfq",
+                        provenance={"source": "sina"}, as_of="2024-06-07")
+        assert dA["core"]["result_sha256"] == dB["core"]["result_sha256"]
+        assert dA["signals"]["dominant"] == dB["signals"]["dominant"]
+        # 被排除的未来事件记 info（future_action_excluded），不算异常、不阻断。
+        excluded = [i for i in sB.corporate_action_infos
+                    if i["reason"] == "future_action_excluded"]
+        assert len(excluded) == 1 and excluded[0]["date"] == "2024-06-10"
+
+    def test_split_effective_on_or_after_ex_date(self, monkeypatch):
+        # BUG-2 反向：as_of=2024-06-10（拆股当天/之后）时，该拆股必须生效——
+        # 之前历史除 10，当日价格对齐新份额。
+        from core.market_data import us_calendar as uc
+        days = uc.get_trading_days("2023-01-01", "2024-06-07")[-250:]
+        base = [_record(d, 1200.0, 1201.0, 1199.0, 1200.0, 1_000_000) for d in days]
+        extra = _record("2024-06-10", 121.79, 122.0, 120.0, 121.79, 7_620_000)
+
+        p = _provider(monkeypatch, lambda url, timeout=20: _payload(base + [extra]))
+        s = p.fetch_klines("usNVDA", start_date="2023-01-01", end_date="2024-06-10")
+        assert s.bars[-1].date == "2024-06-10"
+        assert s.bars[-1].close == pytest.approx(121.79)
+        assert s.bars[0].close == pytest.approx(1200.0 / 10)
 
 
 # ---------------------------------------------------------------- 执行器路由 / 口径

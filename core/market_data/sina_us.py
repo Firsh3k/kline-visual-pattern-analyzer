@@ -80,6 +80,9 @@ GAP_DAYS = 30
 #: 参与分析的尾部根数（与 Core WINDOW 一致）。
 TAIL_BARS = 250
 
+#: 窗口内相邻两根允许的最大自然日间隔；超过即视为跨过源数据洞，fail-closed。
+_WINDOW_GAP_MAX_DAYS = 20
+
 _SINA_DAILY_URL = (
     "https://stock.finance.sina.com.cn/usstock/api/json_v2.php/"
     "US_MinKService.getDailyK?symbol={ticker}"
@@ -516,7 +519,19 @@ class SinaUSDataProvider(DataProvider):
                     symbol, w["date"], w["reason"],
                     w.get("note", "未做调整，请人工复核"),
                 )
-            adjusted_bars = apply_split_forward_adjustment(bars, events)
+            # BUG-2：复权因子只纳入回测截止日之前（含当日）的 confirmed 事件；
+            # 截止日之后的拆股一条都不许进因子，否则旧回测历史会被未来拆股除下去。
+            # 检测 / 核验仍在全历史上做（要能看到断点），被排除的未来事件记 info，不阻断。
+            effective_end = end_date or bars[-1].date
+            adjust_events = [e for e in events if e.date <= effective_end]
+            for e in events:
+                if e.date > effective_end:
+                    infos.append({
+                        "date": e.date, "reason": "future_action_excluded",
+                        "registry": e.to_dict(),
+                        "note": f"回测截止日 {effective_end} 之后的拆股，不进入复权因子",
+                    })
+            adjusted_bars = apply_split_forward_adjustment(bars, adjust_events)
             series_label = self.ADJUSTMENT_LABEL
             note = "拆股已调整、分红未调整"
 
@@ -529,14 +544,31 @@ class SinaUSDataProvider(DataProvider):
             raise MarketDataError(f"日期过滤后无 K 线：{symbol}")
         adjusted_bars = adjusted_bars[-TAIL_BARS:]
 
-        # 窗口内未解释断点：fail-closed，阻断形态结论输出；窗口外留 WARN / anomaly。
-        final_dates = {b.date for b in adjusted_bars}
-        in_window = [w for w in warnings if w["date"] in final_dates]
+        # BUG-1：窗口定义必须在「按 end_date 过滤 + 切尾 250」之后，按日期范围判断。
+        # 缺的那天本来就不在 final_dates 里，按成员判断恒真；改为落在 [窗口起, 窗口止] 内即阻断。
+        ws = adjusted_bars[0].date
+        we = adjusted_bars[-1].date
+        in_window = [w for w in warnings if ws <= w["date"] <= we]
         if in_window:
             details = "; ".join(
                 f"{w['date']}({w['reason']})" for w in in_window)
             raise MarketDataError(
-                f"{symbol} 分析窗口内存在未核验拆股断点：{details}；fail-closed，不出形态结论")
+                f"{symbol} 分析窗口[{ws}→{we}]内存在未核验拆股断点：{details}；"
+                "fail-closed，不出形态结论")
+
+        # 窗口相邻两根本该连续，却跨度 >20 个自然日（窗口跨过源数据洞）：同样 fail-closed，
+        # 避免「缺了一整段还照常出形态」。
+        prev_date: Optional[str] = None
+        for bar in adjusted_bars:
+            if prev_date is not None:
+                gap_days = (datetime.strptime(bar.date, "%Y-%m-%d")
+                            - datetime.strptime(prev_date, "%Y-%m-%d")).days
+                if gap_days > _WINDOW_GAP_MAX_DAYS:
+                    raise MarketDataError(
+                        f"{symbol} 分析窗口跨源数据缺口：{prev_date} → {bar.date} "
+                        f"间隔 {gap_days} 个自然日（>{_WINDOW_GAP_MAX_DAYS}）；"
+                        "fail-closed，不出形态结论")
+            prev_date = bar.date
 
         cal_id = uc.derive_us_calendar_id(ticker)
         series = MarketDataSeries(

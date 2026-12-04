@@ -57,3 +57,15 @@
 | AAPL | 2004-12-31 → 2007-03-19 | 808 天 | 2004 年末基准与 2000 年代初基准不一致；2005-02-28 落在缺口内 |
 | NVDA | 2004-12-31 → 2009-09-16 | 1720 天 | 缺口两侧不可比 |
 | BRK.B | 无缺口 | — | 1996-05-09 起连续 |
+
+## 四、回测窗口护栏（第五轮）
+
+- **窗口内缺口 fail-closed**：按 `as_of` 过滤并切尾 250 根之后，取窗口起止 `ws = adjusted_bars[0].date`、`we = adjusted_bars[-1].date`；已核验拆股日若落在 `ws <= date <= we` 内但当日 K 线缺失，抛 `MarketDataError`（错误信息带日期与原因），不出形态结论；窗口外的同类缺口照旧进 `anomalies` / WARN，不误杀。窗口内相邻两根跨度 > 20 个自然日（窗口跨过源数据洞）同样阻断（`window_spans_data_gap`）。范围判断必须在切尾 250 之后做。
+- **未来事件不参与旧回测**：先算 `effective_end = end_date or bars[-1].date`；只有 `ex_date <= effective_end` 的 confirmed 事件进入复权因子，复权基准锚定 `effective_end`（该日之后累计倍数为 1），不复齐到"今天"；`effective_end` 之后的拆股记 info `future_action_excluded`，不算异常、不阻断。检测 / 核验仍在全历史上做。
+- **试用扫描**：`scripts/us_trial_scan.py` 固定 19 只常用美股 + `--extra-code` 一只，支持 `--mode api`（`/api/scan`）与 `--mode cli`（本地分析器）；逐只记录成功 / 失败、耗时、错误原文、`data_hash`、`as_of`，落 `runs/<YYYY-MM-DD>.json` 并汇总进 `runs/ledger.csv`。
+
+## 五、回滚锚点（本次美股换源）
+
+> **回滚锚点（本次美股换源）**：主应用当前为 `2f14b4c1`（妙搭 release `7713611892250643482`）。若需撤回本次换源，回滚目标即 `2f14b4c1`，并**保留现有数据库**（自选 / 板块数据不回滚）。`v6-web-1.2.0` 是上一发布轮次之前的版本，**不适用于**撤回本次换源。
+
+口径区分：`watchlist-us-codes.migration.sql` / `.rollback.sql` / `.restore.sql` 里出现的 `v6-web-1.2.0` 是**既有自选股约束迁移轮次**的数据库回退口径（恢复"仅 A 股六位数字"状态），与本次美股换源（应用代码 / 取数源）范围不同；这三个 SQL 文件本轮不改动。

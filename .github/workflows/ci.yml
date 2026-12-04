@@ -48,6 +48,11 @@ jobs:
         python -m pytest tests/v6/test_us_market.py -v --tb=short
         echo "V6 US market tests passed (calendar / early-close / ET date validation / fail-closed / eastmoney mock)"
 
+    - name: Run V6 Sina US provider tests (deterministic gate)
+      run: |
+        SKIP_NETWORK_TESTS=1 python -m pytest tests/v6/test_sina_us_provider.py -v --tb=short
+        echo "V6 Sina US provider tests passed (live network smoke excluded from gate)"
+
     - name: Run live data-provider network integration tests (non-blocking)
       continue-on-error: true
       run: |

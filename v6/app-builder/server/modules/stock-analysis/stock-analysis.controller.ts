@@ -4,6 +4,7 @@ import {
 } from '@nestjs/common';
 import {
   assertAsOf,
+  assertAdjustment,
   assertSupportedCode,
   marketOfCode,
 } from './stock-analysis.pure';
@@ -43,7 +44,11 @@ export class StockAnalysisController {
   }
 
   @Get('analyze/:code')
-  async analyze(@Param('code') code: string, @Query('asOf') asOf?: string) {
+  async analyze(
+    @Param('code') code: string,
+    @Query('asOf') asOf?: string,
+    @Query('adjustment') adjustment?: string,
+  ) {
     let checkedCode: string;
     try {
       checkedCode = assertSupportedCode(code);
@@ -56,8 +61,14 @@ export class StockAnalysisController {
     } catch (error) {
       throw new BadRequestException(error instanceof Error ? error.message : 'asOf 不合法');
     }
+    let checkedAdjustment: 'qfq' | 'none';
     try {
-      return await this.service.analyzeStock(checkedCode, checkedAsOf);
+      checkedAdjustment = assertAdjustment(adjustment);  // 仅 qfq / none；非法值 400，不静默丢弃
+    } catch (error) {
+      throw toBadRequest(error, 'adjustment 不合法');
+    }
+    try {
+      return await this.service.analyzeStock(checkedCode, checkedAsOf, checkedAdjustment);
     } catch (error) {
       throw toBadRequest(error, '分析失败');
     }

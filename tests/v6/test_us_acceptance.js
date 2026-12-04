@@ -11,10 +11,11 @@
 const assert = require('assert');
 const { execFileSync } = require('child_process');
 const path = require('path');
-const { loadPage, ROOT } = require('./v4_page_harness');
+const { loadPage, ROOT, PAGE } = require('./v4_page_harness');
 
 const EXPORTS = ['doAnalyze', 'fetchPythonDoc', 'docToV4Data', 'buildMatchesFromDoc', 'pickDominant',
-  'renderAnalysis', 'PATTERNS', 'BEAR_PATTERNS', 'addStock', 'addCustomSector', 'isUSCode', 'isCNCode'];
+  'renderAnalysis', 'PATTERNS', 'BEAR_PATTERNS', 'addStock', 'addCustomSector', 'isUSCode', 'isCNCode',
+  'adjustLabel', 'adjustmentNote'];
 const PY = process.env.PYTHON || 'python3';
 const DOCS = JSON.parse(execFileSync(PY, [path.join(ROOT, 'tests', 'v6', 'us_acceptance_make_docs.py')],
   { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }));
@@ -321,6 +322,38 @@ const setCode = (p, c) => { p.sandbox.document.getElementById('codeInput').value
     p.sandbox.document.getElementById('customSectorCodes').value = 'ZZZZ,600519';
     await p.x.addCustomSector();
     assert.ok(alerts.some(a => a.includes('未在当前已登记') && a.includes('ZZZZ')), '未登记美股应被拦截并点名');
+  });
+
+  console.log('六、口径标签由 provenance.source + adjust 数据驱动（页面不写死数据源/复权文案）');
+
+  const provDoc = (source, adjust) => ({ input: { provenance: { source, adjust } } });
+  await test('sina + split_only → 新浪美股 · 拆股调整', () => {
+    const p = loadPage({ exports: EXPORTS });
+    assert.strictEqual(p.x.adjustLabel(provDoc('sina', 'split_only'), true), '新浪美股 · 拆股调整');
+  });
+  await test('sina + none → 新浪美股 · 不复权', () => {
+    const p = loadPage({ exports: EXPORTS });
+    assert.strictEqual(p.x.adjustLabel(provDoc('sina', 'none'), true), '新浪美股 · 不复权');
+  });
+  await test('eastmoney + qfq → 东方财富 · 前复权', () => {
+    const p = loadPage({ exports: EXPORTS });
+    assert.strictEqual(p.x.adjustLabel(provDoc('eastmoney', 'qfq'), true), '东方财富 · 前复权');
+  });
+  await test('tencent + qfq → 腾讯 · 前复权', () => {
+    const p = loadPage({ exports: EXPORTS });
+    assert.strictEqual(p.x.adjustLabel(provDoc('tencent', 'qfq'), false), '腾讯 · 前复权');
+  });
+  await test('口径备注取自 provenance.adjustment_note，缺省不补写死文案', () => {
+    const p = loadPage({ exports: EXPORTS });
+    assert.strictEqual(p.x.adjustmentNote(provDoc('sina', 'split_only'), true), '');
+    const doc = { input: { provenance: { adjustment_note: '拆股已调整、分红未调整' } } };
+    assert.strictEqual(p.x.adjustmentNote(doc, true), '拆股已调整、分红未调整');
+  });
+  await test('页面源码不存在旧的硬编码美股/复权文案分支', () => {
+    const fs = require('fs');
+    const html = fs.readFileSync(PAGE, 'utf8');
+    assert.ok(!html.includes('新浪美股·拆股调整'), '旧无空格写死文案应已移除');
+    assert.ok(!/美股 新浪/.test(html), '页脚不应再写死新浪美股');
   });
 
   console.log(`\n结果: ${passed} 通过, ${failed} 失败`);

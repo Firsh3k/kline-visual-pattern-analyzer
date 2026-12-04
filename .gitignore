@@ -16,6 +16,7 @@ output/
 .env
 .venv
 venv/
+node_modules/
 
 # IDE
 .vscode/
@@ -32,3 +33,7 @@ Thumbs.db
 
 # FIR-13 校准数据缓存（可重新生成，保留 output/ 下的最终结果）
 data/calibration/*_qfq.json
+
+# 美股试用扫描运行记录（每次运行生成，不入库）
+runs/*.json
+runs/ledger.csv

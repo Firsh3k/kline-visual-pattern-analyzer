@@ -142,17 +142,39 @@ def _fetch_series_for(code: str, symbol: str, adjustment: str, as_of: str | None
 
 
 def _fetch_series_us(symbol: str, adjustment: str, as_of: str | None = None):
-    """用 EastMoneyDataProvider 拉美股日线；fqt 严格对应复权，失败 fail-closed。"""
+    """美股取数路由：默认新浪美股（拆股前复权，分红未调整）；
+    ``US_MARKET_PROVIDER=eastmoney`` 切回东方财富（代码保留，默认不调用）。
+    两个数据源失败均 fail-closed：不做本地算法兜底，不静默降级。
+
+    ``end_date=as_of`` 必须透传：provider 内部先按 start/end 过滤、再取尾部 250 根；
+    若只传起点不传截止日，回测会取到「截至今天」的最后 250 根，执行器再按 as_of 截断即剩 0 根。
+    """
+    import os
     from core import AdjustmentType, FrequencyType
-    from core.market_data.eastmoney_provider import EastMoneyDataProvider
     adj = AdjustmentType.FORWARD if adjustment == "qfq" else AdjustmentType.NONE
     start = _fetch_start(as_of)
-    series = EastMoneyDataProvider().fetch_klines(
-        symbol, start_date=start, frequency=FrequencyType.DAILY, adjustment=adj)
+    end = as_of
+    provider_name = os.environ.get("US_MARKET_PROVIDER", "sina").strip().lower()
+
+    if provider_name == "sina":
+        from core.market_data.sina_us import SinaUSDataProvider
+        series = SinaUSDataProvider().fetch_klines(
+            symbol, start_date=start, end_date=end,
+            frequency=FrequencyType.DAILY, adjustment=adj)
+    elif provider_name == "eastmoney":
+        from core.market_data.eastmoney_provider import EastMoneyDataProvider
+        series = EastMoneyDataProvider().fetch_klines(
+            symbol, start_date=start, end_date=end,
+            frequency=FrequencyType.DAILY, adjustment=adj)
+        if series.adjustment != adj:
+            raise RuntimeError(f"复权方式不一致：请求 {adj.value}，返回 {series.adjustment.value}")
+    else:
+        raise RuntimeError(
+            f"未知美股数据源 US_MARKET_PROVIDER={provider_name!r}"
+            f"（可选 sina / eastmoney），fail-closed")
+
     if not series.bars:
         raise RuntimeError(f"{symbol} 行情返回为空")
-    if series.adjustment != adj:
-        raise RuntimeError(f"复权方式不一致：请求 {adj.value}，返回 {series.adjustment.value}")
     return series
 
 
@@ -163,6 +185,7 @@ def _fetch_series_cn(symbol: str, adjustment: str, as_of: str | None = None):
 
     adj = AdjustmentType.FORWARD if adjustment == "qfq" else AdjustmentType.NONE
     start = _fetch_start(as_of)
+    end = as_of
 
     template = tp._TENCENT_URL
     last_err = None
@@ -170,7 +193,8 @@ def _fetch_series_cn(symbol: str, adjustment: str, as_of: str | None = None):
         tp._TENCENT_URL = template.replace("web.ifzq.gtimg.cn", host)
         try:
             series = tp.TencentDataProvider().fetch_klines(
-                symbol, start_date=start, frequency=FrequencyType.DAILY, adjustment=adj)
+                symbol, start_date=start, end_date=end,
+                frequency=FrequencyType.DAILY, adjustment=adj)
             if not series.bars:
                 raise RuntimeError(f"{symbol} 行情返回为空")
             if series.adjustment != adj:
@@ -215,6 +239,27 @@ def _series_to_bars(series) -> list:
             for b in series.bars]
 
 
+#: provider source → 数据源中文名（页面与 API 共用这一份映射，页面不得再写死字符串）。
+_SOURCE_LABELS = {"sina": "新浪美股", "eastmoney": "东方财富", "tencent": "腾讯"}
+
+
+def _derive_adjustment(source: str, adjustment: str, series) -> dict:
+    """单一事实来源：由 provider ``source`` + 请求 ``adjustment`` 推导实际生效口径。
+
+    返回 ``adjust / split_adjusted / dividends_adjusted``：
+      - sina + qfq       → split_only（仅拆股调整，分红未调）；sina + none → none（真不复权）；
+      - tencent/eastmoney + qfq → qfq（前复权，拆股 + 分红均调）；none → none。
+    """
+    requested = adjustment
+    if source == "sina":
+        if requested == "qfq":
+            return {"adjust": "split_only", "split_adjusted": True, "dividends_adjusted": False}
+        return {"adjust": "none", "split_adjusted": False, "dividends_adjusted": False}
+    effective = getattr(series.adjustment, "value", requested)
+    return {"adjust": effective, "split_adjusted": effective == "qfq",
+            "dividends_adjusted": effective == "qfq"}
+
+
 def _provenance(series, adjustment: str) -> dict:
     last = series.bars[-1]
     raw_hash = last.provenance.raw_payload_hash if getattr(last, "provenance", None) else None
@@ -224,14 +269,38 @@ def _provenance(series, adjustment: str) -> dict:
             qr = series.quality_report.to_dict()
         except Exception:  # noqa: BLE001
             qr = None
-    return {
-        "source": getattr(series.source, "value", "tencent"),
+    source = getattr(series.source, "value", "tencent")
+    derived = _derive_adjustment(source, adjustment, series)
+    prov = {
+        "source": source,
+        "source_label": _SOURCE_LABELS.get(source, source),
         "mode": "live",
-        "adjustment": getattr(series.adjustment, "value", adjustment),
+        # adjustment = 用户请求值（qfq / none）；adjust = 实际生效方式（split_only / qfq / none）。
+        "adjustment": adjustment,
+        **derived,
         "fetched_at": getattr(series, "fetched_at", None),
         "raw_payload_sha256": raw_hash,
         "quality_report": qr,
     }
+    # 美股新浪拆股核验口径溯源（A 股腾讯路径无这些属性，保持缺省，不影响既有出参）。
+    default_note = None
+    if source == "sina":
+        default_note = ("拆股已调整、分红未调整" if derived["adjust"] == "split_only"
+                        else "不复权（原始行情，含拆股跳空与分红）")
+    note = getattr(series, "adjustment_note", None) or default_note
+    if note:
+        prov["adjustment_note"] = note
+    if getattr(series, "split_events", None) is not None:
+        prov["split_events"] = series.split_events
+    if getattr(series, "unresolved_split_warnings", None) is not None:
+        prov["unresolved_split_warnings"] = series.unresolved_split_warnings
+    if getattr(series, "corporate_action_infos", None) is not None:
+        prov["corporate_action_infos"] = series.corporate_action_infos
+    if getattr(series, "anomalies", None) is not None:
+        prov["anomalies"] = series.anomalies
+    if getattr(series, "fetch_range", None) is not None:
+        prov["fetch_range"] = series.fetch_range
+    return prov
 
 
 def analyze_stock(code: str, as_of: str | None = None, adjustment: str = "qfq") -> dict:

@@ -5,22 +5,30 @@
 
 固定 19 只常用美股，另可通过 `--extra-code` 追加一只（凑满 20 只）。两种模式：
 
-- ``--mode api``：打并行应用的 ``POST /api/scan``（浏览器侧口径，需会话 cookie 与 CSRF）::
+- ``--mode api``：默认打并行应用的 ``POST /api/scan``（浏览器侧口径，需会话 cookie 与 CSRF）；
+  批量端点不返回逐只耗时，逐只 ``elapsed_s`` 记 ``null``，仅 ``wall_clock_s`` 为整批真实耗时。
+  加 ``--per-code`` 改为逐只打 ``GET /api/analyze/<code>``，取真实逐只耗时::
 
+      # 批量口径（默认）
       python3 scripts/us_trial_scan.py --mode api \
           --base https://<并行应用地址> --cookie "<suda 会话>" --csrf <token>
+      # 逐只口径（真实逐只耗时）
+      python3 scripts/us_trial_scan.py --mode api --per-code \
+          --base https://<并行应用地址> --cookie "<suda 会话>" --csrf <token>
 
-- ``--mode cli``：串行跑本地 Python 分析器（无 SSO 依赖，用于沙箱 / VM 复跑）::
+- ``--mode cli``：串行跑本地 Python 分析器（无 SSO 依赖，用于沙箱 / VM 复跑），逐只真实计时::
 
       python3 scripts/us_trial_scan.py --mode cli \
           --python-analyzer v6/app-builder/python_analyzer.py
 
 每次运行：
-- 逐只记录 code、成功 / 失败、耗时、错误原文、data_hash、as_of，写 ``runs/<YYYY-MM-DD>.json``；
+- 逐只记录 code、成功 / 失败、耗时（批量 API 口径下为 null）、错误原文、data_hash、as_of，
+  写 ``runs/<YYYY-MM-DD>.json``；
 - 汇总 append 到 ``runs/ledger.csv``，列：
   ``date,total,success,failed,fail_reasons,wall_clock_s,avg_s,release_id,head_sha,notes``。
 
-失败原因必须记原文（如 ``UNSUPPORTED_CODE``、超时、HTTP 5xx），不能只记 0/1。
+``wall_clock_s`` / ``avg_s`` 必须是真实测量得来（``avg_s = wall_clock_s / total``），
+不用常数凑。失败原因必须记原文（如 ``UNSUPPORTED_CODE``、超时、HTTP 5xx），不能只记 0/1。
 """
 from __future__ import annotations
 
@@ -66,40 +74,106 @@ def _http_post(url: str, body: Dict[str, Any], cookie: Optional[str],
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _http_get(url: str, cookie: Optional[str], csrf: Optional[str],
+              timeout: int = 30) -> Dict[str, Any]:
+    headers = {"Accept": "application/json"}
+    if cookie:
+        headers["Cookie"] = cookie
+    if csrf:
+        headers["x-suda-csrf-token"] = csrf
+        headers["Cookie"] = f"suda-csrf-token={csrf}" + (f"; {cookie}" if cookie else "")
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _analyze_doc_fields(doc: Dict[str, Any]) -> Dict[str, Any]:
+    """从 /api/analyze 完整返回里取 data_hash / as_of / name / dominant。"""
+    data_hash = (doc.get("input") or {}).get("data_hash") \
+        or (doc.get("summary") or {}).get("data_hash")
+    summary = doc.get("summary") or {}
+    return {
+        "data_hash": data_hash,
+        "as_of": doc.get("as_of") or summary.get("as_of"),
+        "name": doc.get("name"),
+        "dominant": summary.get("dominant"),
+    }
+
+
 def run_api(codes: List[str], base: str, cookie: Optional[str],
-            csrf: Optional[str], timeout: int) -> List[Dict[str, Any]]:
-    """打 /api/scan；按 code 归并成功项与失败原文。"""
+            csrf: Optional[str], timeout: int,
+            per_code: bool = False) -> List[Dict[str, Any]]:
+    """API 模式。
+
+    - ``per_code=False``：一次 ``POST /api/scan`` 批量请求；服务端不返回逐只耗时，
+      逐只 ``elapsed_s`` 为 ``None``（不伪造批量总时长）。
+    - ``per_code=True``：逐只 ``GET /api/analyze/<code>``，记录真实逐只耗时。
+    """
     base = base.rstrip("/")
-    started = time.monotonic()
-    try:
-        payload = _http_post(f"{base}/api/scan", {"codes": codes}, cookie, csrf, timeout)
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:500]
-        raise RuntimeError(f"HTTP {exc.code}: {detail}") from exc
-    except Exception as exc:  # noqa: BLE001 - 统一记原文
-        raise RuntimeError(f"请求 /api/scan 失败：{exc}") from exc
 
-    items = {str(i.get("code")): i for i in payload.get("items", [])}
-    failed = {str(f.get("code")): f.get("reason", "未知错误") for f in payload.get("failed", [])}
+    if not per_code:
+        try:
+            payload = _http_post(f"{base}/api/scan", {"codes": codes}, cookie, csrf, timeout)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:500]
+            raise RuntimeError(f"HTTP {exc.code}: {detail}") from exc
+        except Exception as exc:  # noqa: BLE001 - 统一记原文
+            raise RuntimeError(f"请求 /api/scan 失败：{exc}") from exc
 
-    results: List[Dict[str, Any]] = []
+        items = {str(i.get("code")): i for i in payload.get("items", [])}
+        failed = {str(f.get("code")): f.get("reason", "未知错误")
+                  for f in payload.get("failed", [])}
+
+        results: List[Dict[str, Any]] = []
+        for code in codes:
+            if code in items:
+                item = items[code]
+                results.append({
+                    "code": code, "ok": True, "elapsed_s": None,
+                    "error": None,
+                    "data_hash": item.get("data_hash"),
+                    "as_of": item.get("as_of"),
+                    "name": item.get("name"),
+                    "dominant": item.get("dominant"),
+                })
+            else:
+                results.append({
+                    "code": code, "ok": False, "elapsed_s": None,
+                    "error": failed.get(code, "未出现在成功或失败清单中"),
+                    "data_hash": None, "as_of": None, "name": None, "dominant": None,
+                })
+        return results
+
+    # 逐只口径：真实逐只计时
+    results = []
     for code in codes:
-        elapsed = time.monotonic() - started  # 批量口径：整批耗时归入每只
-        if code in items:
-            item = items[code]
+        t0 = time.monotonic()
+        try:
+            doc = _http_get(f"{base}/api/analyze/{code}", cookie, csrf, timeout)
+            elapsed = round(time.monotonic() - t0, 3)
             results.append({
-                "code": code, "ok": True, "elapsed_s": round(elapsed, 3),
-                "error": None,
-                "data_hash": item.get("data_hash"),
-                "as_of": item.get("as_of"),
-                "name": item.get("name"),
-                "dominant": item.get("dominant"),
+                "code": code, "ok": True, "elapsed_s": elapsed, "error": None,
+                **_analyze_doc_fields(doc),
             })
-        else:
+        except urllib.error.HTTPError as exc:
+            elapsed = round(time.monotonic() - t0, 3)
+            detail = exc.read().decode("utf-8", errors="replace")[:500]
+            try:
+                body = json.loads(detail)
+                reason = body.get("message") or body.get("error") or detail
+            except json.JSONDecodeError:
+                reason = detail
             results.append({
-                "code": code, "ok": False, "elapsed_s": round(elapsed, 3),
-                "error": failed.get(code, "未出现在成功或失败清单中"),
+                "code": code, "ok": False, "elapsed_s": elapsed,
+                "error": f"HTTP {exc.code}: {reason}",
                 "data_hash": None, "as_of": None, "name": None, "dominant": None,
+            })
+        except Exception as exc:  # noqa: BLE001 - 记原文
+            results.append({
+                "code": code, "ok": False,
+                "elapsed_s": round(time.monotonic() - t0, 3),
+                "error": str(exc), "data_hash": None, "as_of": None,
+                "name": None, "dominant": None,
             })
     return results
 
@@ -155,6 +229,8 @@ def main() -> int:
     ap.add_argument("--csrf", help="API 模式：CSRF token")
     ap.add_argument("--python-analyzer", help="CLI 模式：python_analyzer.py 路径")
     ap.add_argument("--extra-code", help="在固定清单外追加一只代码")
+    ap.add_argument("--per-code", action="store_true",
+                    help="API 模式：逐只打 /api/analyze/<code> 取真实逐只耗时（默认批量 /api/scan）")
     ap.add_argument("--timeout", type=int, default=30, help="单只 / 批量超时秒数")
     ap.add_argument("--release-id", default="", help="发布号（记入 ledger）")
     ap.add_argument("--head-sha", default="", help="head SHA（记入 ledger）")
@@ -166,10 +242,17 @@ def main() -> int:
         codes.append(args.extra_code.upper())
 
     t0 = time.monotonic()
+    timing_note: str
     if args.mode == "api":
         if not args.base:
             ap.error("api 模式需要 --base")
-        results = run_api(codes, args.base, args.cookie, args.csrf, args.timeout)
+        results = run_api(codes, args.base, args.cookie, args.csrf, args.timeout,
+                          per_code=args.per_code)
+        if args.per_code:
+            timing_note = "逐只打 /api/analyze/<code>，elapsed_s 为真实逐只耗时"
+        else:
+            timing_note = ("批量端点 /api/scan 不返回逐只耗时，elapsed_s 为 null；"
+                           "wall_clock_s 为整批真实耗时，avg_s = wall_clock_s / total")
     else:
         if not args.python_analyzer:
             ap.error("cli 模式需要 --python-analyzer")
@@ -177,6 +260,7 @@ def main() -> int:
         if not analyzer.is_absolute():
             analyzer = REPO_ROOT / analyzer
         results = run_cli(codes, analyzer, args.timeout)
+        timing_note = "串行跑本地分析器，elapsed_s 为真实逐只耗时"
 
     wall_clock = round(time.monotonic() - t0, 3)
     success = sum(1 for r in results if r["ok"])
@@ -188,9 +272,11 @@ def main() -> int:
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     report = {
         "date": today, "mode": args.mode, "base": args.base or None,
+        "per_code": bool(args.per_code) if args.mode == "api" else None,
         "release_id": args.release_id, "head_sha": args.head_sha,
         "total": len(results), "success": success, "failed": failed,
         "wall_clock_s": wall_clock, "avg_s": avg_s,
+        "timing_note": timing_note,
         "fail_reasons": fail_reasons, "results": results,
     }
     report_path = RUNS_DIR / f"{today}.json"

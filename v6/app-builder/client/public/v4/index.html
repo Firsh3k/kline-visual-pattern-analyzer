@@ -57,11 +57,30 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC"
 .down { color: #2ecc71; }
 .chart-section { background: #1a2332; border-radius: 10px; padding: 16px; margin-bottom: 16px; border: 1px solid #2a3441; }
 .chart-section h3 { font-size: 15px; margin-bottom: 10px; color: #aabbcc; }
+.chart-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+.chart-tools button { background: #22303f; color: #c8d6e5; border: 1px solid #2a3441; border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; }
+.chart-tools button:hover { border-color: #4a5a6a; color: #fff; }
+.chart-tools .hint { font-size: 11px; color: #556677; }
+.chart-tip { font-size: 11px; color: #556677; margin-bottom: 8px; }
+.point-list { display: flex; flex-direction: column; gap: 6px; }
+.point-row { display: flex; align-items: center; gap: 8px; padding: 8px 10px; background: #141c28; border: 1px solid #2a3441; border-radius: 6px; font-size: 13px; color: #c8d6e5; cursor: pointer; }
+.point-row:hover { border-color: #4a5a6a; }
+.point-row.sel { border-color: #f39c12; background: #1d2836; }
+.point-row .dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; }
+.point-row .nm { font-weight: 600; }
+.point-row .dt { color: #8899aa; font-variant-numeric: tabular-nums; }
+.point-row .pr { margin-left: auto; font-variant-numeric: tabular-nums; }
+.point-detail { margin-top: 10px; padding: 10px 12px; background: #141c28; border: 1px solid #2a3441; border-radius: 6px; font-size: 13px; color: #c8d6e5; line-height: 1.7; }
+.point-detail .t { font-weight: 600; color: #fff; margin-bottom: 4px; }
+.point-detail .aux { font-size: 11px; color: #e67e22; border: 1px solid #e67e22; border-radius: 4px; padding: 0 5px; margin-left: 6px; }
 canvas { width: 100%; display: block; }
 .analysis-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 16px; }
 .analysis-card { background: #1a2332; border-radius: 10px; padding: 16px; border: 1px solid #2a3441; }
 .analysis-card h3 { font-size: 15px; margin-bottom: 12px; color: #aabbcc; border-bottom: 1px solid #2a3441; padding-bottom: 8px; }
-.match-item { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.match-item { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; padding: 4px 6px; border-radius: 6px; border: 1px solid transparent; cursor: pointer; }
+.match-item:hover { background: #1d2836; }
+.match-item.sel { border-color: #f39c12; background: #1d2836; }
+.match-item.sel .label { color: #fff; }
 .match-item .label { width: 100px; font-size: 13px; color: #aabbcc; }
 .match-item .bar-bg { flex: 1; height: 20px; background: #0f1419; border-radius: 4px; overflow: hidden; }
 .match-item .bar { height: 100%; border-radius: 4px; transition: width 0.5s; }
@@ -388,6 +407,8 @@ BEAR_PATTERNS.forEach(p => { PATTERN_NAMES[p.id] = p.name; });
 
 // ============ 渲染图形库 ============
 let currentPatternType = 'bull';
+// 当前图表选定态（默认主导形态；点形态卡片或背离点后跟随所选）。由 renderAnalysis 初始化。
+let CHART_SEL = null;
 function renderPatterns() {
   const grid = document.getElementById('patternGrid');
   const list = currentPatternType === 'bull' ? PATTERNS : BEAR_PATTERNS;
@@ -701,6 +722,14 @@ function latestInstance(doc, pid) {
 
 const PY_LINE_COLORS = { neckline: '#f39c12', platform_edge: '#f39c12' };
 
+// 主图上的短标签（避免“左颈线点”这类长点名把主图铺满文字）；详情里仍用 Python 原始点名。
+const SHORT_POINT_LABEL = {
+  '左肩': '左肩', '头': '头部', '右肩': '右肩',
+  '左颈线点': '左颈', '右颈线点': '右颈', '颈线点': '颈线',
+  '左底': '左底', '右底': '右底', '左顶': '左顶', '右顶': '右顶'
+};
+const POINT_SHORT_MAX = 5;   // 兜底：未知点名截断到 5 字，保持主图可读
+
 function pyToV4Match(inst, sig) {
   // fail-closed：未知方向 / 阶段 / 类别 / 缺分数一律抛错，不套“构建中”等默认文案（R67-4）
   pyAssert(sig && typeof sig === 'object', `${inst && inst.pattern_id} 缺少信号层数据`);
@@ -738,7 +767,17 @@ function pyToV4Match(inst, sig) {
   // 关键点 idx 基于 doc.bars（与图表同源）；颈线 / 平台线段由 Python 给出两端锚点，前端原样绘制（R67-2）。
   const markers = { points: [], lines: [], segments: [] };
   (inst.key_points || []).forEach(kp => {
-    markers.points.push({ idx: kp.index, price: Number(kp.price), label: kp.name || '' });
+    // 第一版直接复用 Python Core 的点位（点名/日期/价格/成因），不重算形态、不重新拟合关键点。
+    markers.points.push({
+      idx: kp.index,
+      price: Number(kp.price),
+      label: kp.name || '',
+      short: SHORT_POINT_LABEL[kp.name] || String(kp.name || '').slice(0, POINT_SHORT_MAX),
+      date: kp.date || '',
+      desc: kp.description || '',
+      kind: 'pattern',
+      pid: inst.pattern_id,
+    });
   });
   sig.lines.forEach(l => markers.segments.push({ idx1: l.idx1, price1: l.price1, idx2: l.idx2, price2: l.price2,
     label: l.label, color: PY_LINE_COLORS[l.kind] || '#f39c12' }));
@@ -1714,17 +1753,25 @@ function clipSegment(seg, lo, hi) {
   return { seg, i1, i2, p1: at(i1), p2: at(i2) };
 }
 
-function drawKline(canvas, data, ind, startIdx, endIdx, showMA, markers) {
+function drawKline(canvas, data, ind, startIdx, endIdx, showMA, markers, opts) {
   const dpr = window.devicePixelRatio || 1;
   const rect = canvas.getBoundingClientRect();
+  // MACD 指标带：有指标数据才加高画布，避免没有 DIF 时留空白区
+  const hasMacd = !!(ind && Array.isArray(ind.dif) && ind.dif.length);
+  const macdH = hasMacd ? 78 : 0;
+  const H = 320 + macdH;
   canvas.width = rect.width * dpr;
-  canvas.height = 320 * dpr;
+  canvas.height = H * dpr;
   const ctx = canvas.getContext('2d');
   ctx.scale(dpr, dpr);
-  const W = rect.width, H = 320;
+  const W = rect.width;
   const padL = 50, padR = 70, padT = 10, padB = 25;
   const volH = 60;
-  const priceH = H - padT - padB - volH - 10;
+  const priceH = H - padT - padB - volH - (hasMacd ? macdH + 10 : 0) - 10;
+  const volTop = padT + priceH + 10;
+  const macdTop = volTop + volH + 10;
+  const hits = [];   // 点击命中区（CSS 像素），供点位点击查询使用
+  const highlight = (opts && opts.highlightIdx != null) ? opts.highlightIdx : null;
   const slice = data.slice(startIdx, endIdx);
   if (slice.length === 0) return;
   const highs = slice.map(d => d.high), lows = slice.map(d => d.low);
@@ -1778,7 +1825,7 @@ function drawKline(canvas, data, ind, startIdx, endIdx, showMA, markers) {
     ctx.fillRect(x - bw/2, bodyTop, bw, bodyH);
     // 成交量
     const vh = d.volume / maxV * volH;
-    const vy = padT + priceH + 10 + volH - vh;
+    const vy = volTop + volH - vh;
     ctx.globalAlpha = 0.6;
     ctx.fillRect(x - bw/2, vy, bw, vh);
     ctx.globalAlpha = 1;
@@ -1846,35 +1893,179 @@ function drawKline(canvas, data, ind, startIdx, endIdx, showMA, markers) {
       ctx.textAlign = 'left';
       ctx.fillText(v.seg.label + ' ' + v.p2.toFixed(2), W - padR + 4, y2 + 4);
     });
-    // 关键点（左底、右底、左肩、头部、右肩等）
+    // 关键点（左底、右底、左肩、头部、右肩等）：只画短标签，完整日期/价格/说明点一下再看
     if (markers.points) {
+      const placedLabels = [];   // 已放标签的矩形（用于标签之间避让）
+      canvas.__labelRects = placedLabels;
+      const vis = [];            // 当前可见关键点
       markers.points.forEach(pt => {
         const localIdx = pt.idx - startIdx;
         if (localIdx < 0 || localIdx >= slice.length) return;
         const x = padL + localIdx * cw + cw / 2;
         const y = padT + (maxP - pt.price) / pRange * priceH;
         if (y < padT - 10 || y > padT + priceH + 10) return;
-        // 画圆圈
-        ctx.strokeStyle = pt.color || '#e74c3c';
-        ctx.lineWidth = 2;
+        vis.push({ x, y, pt });
+      });
+      // 先画圆圈，再放标签：放标签时要避开所有圆圈，避免手机上标签压住点位
+      vis.forEach(v => {
+        const color = v.pt.color || '#e74c3c';
+        const isSel = highlight === v.pt.idx;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = isSel ? 3 : 2;
         ctx.beginPath();
-        ctx.arc(x, y, 6, 0, Math.PI * 2);
+        ctx.arc(v.x, v.y, isSel ? 8 : 6, 0, Math.PI * 2);
         ctx.stroke();
-        ctx.fillStyle = pt.color || '#e74c3c';
+        if (isSel) {
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.arc(v.x, v.y, 11, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.fillStyle = color;
         ctx.beginPath();
-        ctx.arc(x, y, 2.5, 0, Math.PI * 2);
+        ctx.arc(v.x, v.y, 2, 0, Math.PI * 2);
         ctx.fill();
-        // 标签
+      });
+      // 圆圈（含选中高亮环）占用的矩形；标签不得与之相交
+      const markerBoxes = vis.map(v => ({ x: v.x, y: v.y, w: 24, h: 24 }));
+      const overlaps = (a, b) => Math.abs(a.x - b.x) < (a.w + b.w) / 2 + 1 && Math.abs(a.y - b.y) < (a.h + b.h) / 2 + 1;
+      vis.forEach(v => {
+        const { x, y, pt } = v;
+        const color = pt.color || '#e74c3c';
         ctx.font = 'bold 10px sans-serif';
         ctx.textAlign = 'center';
-        const labelY = y - 12 < padT + 5 ? y + 18 : y - 10;
+        const text = pt.short || pt.label || '';
+        const tw = Math.max(22, ctx.measureText(text).width + 10);
+        const boxH = 13;
+        // 候选位置：先上后下，逐步拉开；都放不下再退回默认位置
+        const offsets = [-17, -31, -45, -59, -73, -87, -101, 24, 38, 52, 66, 80];
+        const cands = offsets.map(dy => ({ x, y: y + dy, w: tw, h: boxH }));
+        const free = cand => cand.y - boxH / 2 >= padT + 2 && cand.y + boxH / 2 <= padT + priceH + 2
+          && !placedLabels.some(r => overlaps(cand, r))
+          && !markerBoxes.some(m => overlaps(cand, m));
+        let chosen = cands.find(free) || null;
+        // 极端拥挤（手机上 5 个点挤在几十像素内）时，整体扫描一个空位，宁可拉远也不压点
+        if (!chosen) {
+          for (let cy = padT + 8; cy <= padT + priceH - 8 && !chosen; cy += 6) {
+            const cand = { x, y: cy, w: tw, h: boxH };
+            if (free(cand)) chosen = cand;
+          }
+        }
+        if (!chosen) chosen = { x, y: Math.max(padT + 8, Math.min(padT + priceH - 8, y - 17)), w: tw, h: boxH };
+        placedLabels.push({ x: chosen.x, y: chosen.y, w: chosen.w, h: boxH, text });
+        // 标签被挤得较远时，用一条细虚线指回自己的圆圈，避免认错点
+        if (Math.abs(chosen.y - y) > 24) {
+          ctx.strokeStyle = color;
+          ctx.globalAlpha = 0.55;
+          ctx.lineWidth = 0.8;
+          ctx.setLineDash([2, 3]);
+          ctx.beginPath();
+          ctx.moveTo(x, y + (chosen.y < y ? -7 : 7));
+          ctx.lineTo(x, chosen.y + (chosen.y < y ? boxH / 2 : -boxH / 2));
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.globalAlpha = 1;
+        }
         ctx.fillStyle = '#0f1419';
-        ctx.fillRect(x - 18, labelY - 9, 36, 13);
-        ctx.fillStyle = pt.color || '#e74c3c';
-        ctx.fillText(pt.label, x, labelY);
+        ctx.fillRect(chosen.x - tw / 2, chosen.y - boxH / 2, tw, boxH);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 0.8;
+        ctx.strokeRect(chosen.x - tw / 2, chosen.y - boxH / 2, tw, boxH);
+        ctx.fillStyle = color;
+        ctx.fillText(text, chosen.x, chosen.y + 3.5);
+        // 命中区：以圆圈为中心，半径放宽便于手机上点
+        hits.push({ x, y, r: 16, pt });
       });
     }
   }
+
+  // ===== MACD 指标带（DIF / DEA / 柱）=====
+  // 背离点同步标出同两天的 DIF 值：一眼看出“价格更低、指标没更低”。
+  if (hasMacd) {
+    ctx.strokeStyle = '#2a3441'; ctx.lineWidth = 0.5;
+    ctx.beginPath(); ctx.moveTo(padL, macdTop - 6); ctx.lineTo(W - padR, macdTop - 6); ctx.stroke();
+    ctx.fillStyle = '#556677'; ctx.font = '9px sans-serif'; ctx.textAlign = 'left';
+    ctx.fillText('MACD(12,26,9)', padL, macdTop - 9);
+
+    const difS = [], deaS = [], macdS = [];
+    for (let i = startIdx; i < endIdx; i++) {
+      difS.push(ind.dif[i] == null ? null : ind.dif[i]);
+      deaS.push(ind.dea[i] == null ? null : ind.dea[i]);
+      macdS.push(ind.macd[i] == null ? null : ind.macd[i]);
+    }
+    const allVals = difS.concat(deaS, macdS).filter(v => v != null);
+    if (allVals.length) {
+      let mMax = Math.max(...allVals, 0), mMin = Math.min(...allVals, 0);
+      if (mMax === mMin) { mMax += 1; mMin -= 1; }
+      const yM = v => macdTop + (mMax - v) / (mMax - mMin) * macdH;
+      const y0 = yM(0);
+      // 零轴
+      ctx.strokeStyle = '#3a4553'; ctx.lineWidth = 0.8; ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(padL, y0); ctx.lineTo(W - padR, y0); ctx.stroke();
+      ctx.setLineDash([]);
+      // MACD 柱
+      macdS.forEach((v, i) => {
+        if (v == null) return;
+        const x = padL + i * cw + cw / 2;
+        const y = yM(v);
+        ctx.fillStyle = v >= 0 ? 'rgba(231,76,60,0.7)' : 'rgba(46,204,113,0.7)';
+        ctx.fillRect(x - bw / 2, Math.min(y, y0), bw, Math.max(1, Math.abs(y - y0)));
+      });
+      // DIF / DEA 两条线
+      const lineAt = (arr, color) => {
+        ctx.strokeStyle = color; ctx.lineWidth = 1; ctx.beginPath();
+        let started = false;
+        arr.forEach((v, i) => {
+          if (v == null) return;
+          const x = padL + i * cw + cw / 2;
+          const y = yM(v);
+          if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+      };
+      lineAt(difS, '#f1c40f');
+      lineAt(deaS, '#3498db');
+      // 背离点：哪条指标触发就画在哪条上（DIF=空心圆，MACD柱=实心方块），两者都触发时都画
+      const macdMarks = [];
+      (markers && markers.points ? markers.points : []).filter(p => p.kind === 'divergence').forEach(pt => {
+        const localIdx = pt.idx - startIdx;
+        if (localIdx < 0 || localIdx >= slice.length) return;
+        const x = padL + localIdx * cw + cw / 2;
+        const yPrice = padT + (maxP - pt.price) / pRange * priceH;
+        const which = (pt.marks && pt.marks.length) ? pt.marks : ['dif'];
+        which.forEach(indicator => {
+          const v = indicator === 'macd' ? pt.macd : pt.dif;
+          if (v == null) return;
+          const y = yM(v);
+          // 竖向虚线连回价格图上的同一天
+          ctx.setLineDash([2, 3]);
+          ctx.strokeStyle = 'rgba(230,126,34,0.45)';
+          ctx.beginPath(); ctx.moveTo(x, yPrice); ctx.lineTo(x, y); ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.strokeStyle = pt.color || '#e67e22';
+          ctx.fillStyle = pt.color || '#e67e22';
+          ctx.lineWidth = 2;
+          let shape = null;
+          if (indicator === 'dif') {
+            // DIF 线：大空心圆（半径 6，能罩住方块的四角）
+            ctx.beginPath(); ctx.arc(x, y, 6, 0, Math.PI * 2); ctx.stroke();
+            shape = { kind: 'circle', r: 6 };
+          } else {
+            // MACD 柱：小实心方块落在柱顶；与 DIF 同值时正好套在圆圈里，两者都看得见
+            ctx.fillRect(x - 3, y - 3, 6, 6);
+            ctx.strokeRect(x - 3, y - 3, 6, 6);
+            shape = { kind: 'square', r: 3 };
+          }
+          macdMarks.push({ indicator, idx: pt.idx, x, y, value: v, shape });
+        });
+      });
+      canvas.__macdMarks = macdMarks;
+    }
+  }
+
+  // 回写绘制上下文：供点位点击命中与“放大该形态”重新绘制使用
+  canvas.__ctx = { data, ind, markers, n: data.length, startIdx, endIdx, hits };
 
   // 日期标签
   ctx.fillStyle = '#556677'; ctx.font = '10px sans-serif'; ctx.textAlign = 'center';
@@ -2668,6 +2859,11 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
 
     <div class="chart-section">
       <h3>250日全景K线</h3>
+      <div class="chart-tools">
+        <button onclick="zoomToPattern('chartFull')">放大该形态</button>
+        <button onclick="resetZoom('chartFull')">回到全图</button>
+        <span class="hint" id="chartRangeHint">显示全部 250 根</span>
+      </div>
       <div class="legend">
         <span><i style="background:#f39c12"></i>MA5</span>
         <span><i style="background:#3498db"></i>MA10</span>
@@ -2680,7 +2876,14 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
     </div>
     <div class="chart-section">
       <h3>近60日放大K线</h3>
+      <div class="chart-tip">圆圈为形态关键点，点一下可看准确日期与价格。</div>
       <canvas id="chart60"></canvas>
+    </div>
+    <div class="chart-section">
+      <h3>形态点位清单 <span id="pointListTitle" style="font-size:12px;color:#f39c12;font-weight:400;"></span></h3>
+      <div class="chart-tip">默认显示主导形态；点上方任一形态卡片可切换，清单与「放大该形态」都跟随所选。标注“技术辅助”的为背离等辅助判断，不代表已确认反转。</div>
+      <div class="point-list" id="pointList"></div>
+      <div class="point-detail" id="pointDetail" style="display:none"></div>
     </div>
     <div class="analysis-grid m-stack" style="grid-template-columns: 1fr 1fr 1fr;">
        <div class="analysis-card">
@@ -2691,7 +2894,7 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
            const active = d.__confirmed;
            const failed = d.__stage === 'failed_break';
            const color = active ? '#e74c3c' : failed ? '#f39c12' : (score >= 40 ? '#f39c12' : '#556677');
-           return `<div class="match-item">
+           return `<div class="match-item" data-pid="${p.id}" data-dir="bull" onclick="selectPattern('${p.id}','bull')">
              <span class="label">${p.name}${active ? '<span style="font-size:10px;color:#e74c3c;background:rgba(231,76,60,0.15);padding:1px 5px;border-radius:4px;margin-left:4px;font-weight:400;">已确认</span>' : ''}<br><span style="font-size:10px;color:${active?'#e74c3c':failed?'#f39c12':'#8899aa'};font-weight:400;">${d.stage}${d.__lastDate ? ' · ' + d.__lastDate.slice(0,10) : ''}</span></span>
              <div class="bar-bg"><div class="bar" style="width:${score}%;background:${color}"></div></div>
              <span class="pct" style="color:${color}" title="信号强度，非胜率">${score}</span>
@@ -2706,7 +2909,7 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
            const active = d.__confirmed;
            const failed = d.__stage === 'failed_break';
            const color = active ? '#2ecc71' : failed ? '#f39c12' : (score >= 40 ? '#f39c12' : '#556677');
-           return `<div class="match-item">
+           return `<div class="match-item" data-pid="${p.id}" data-dir="bear" onclick="selectPattern('${p.id}','bear')">
              <span class="label">${p.name}${active ? '<span style="font-size:10px;color:#2ecc71;background:rgba(46,204,113,0.15);padding:1px 5px;border-radius:4px;margin-left:4px;font-weight:400;">已确认</span>' : ''}<br><span style="font-size:10px;color:${active?'#2ecc71':failed?'#f39c12':'#8899aa'};font-weight:400;">${d.stage}${d.__lastDate ? ' · ' + d.__lastDate.slice(0,10) : ''}</span></span>
              <div class="bar-bg"><div class="bar" style="width:${score}%;background:${color}"></div></div>
              <span class="pct" style="color:${color}" title="信号强度，非胜率">${score}</span>
@@ -2861,35 +3064,355 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
     </div>
   `;
 
-  // 绘制图表：只标注“当前主导形态”（Python Core，index 与 doc.bars 同源），未确认形态用灰色；MACD背离为技术补充。
+  // 绘制图表：默认标注主导形态（Python Core，index 与 doc.bars 同源），未确认形态用灰色；MACD 背离为技术补充。
   setTimeout(() => {
     // 50ms 内若又开始了一次分析（如 ?code= 链接的两处自动分析、连点快捷代码），结果区已被替换、画布已不在：
     // 跳过这次过期的绘制，由新的结果自己画（FIR-41 第 6 项测试在慢速设备上发现）
     const cf = document.getElementById('chartFull'), c6 = document.getElementById('chart60');
     if (!cf || !c6) return;
-    const mergedMarkers = buildChartMarkers(offline, bestDetail, bestConfirmed, bestType, macdDiv);
-    drawKline(cf, data, ind, 0, n, true, mergedMarkers);
-    drawKline(c6, data, ind, Math.max(0, n-60), n, true, mergedMarkers);
+    // 选定态：默认主导形态；点其他形态卡片或背离点后，清单与放大范围跟随所选
+    const divMarks = buildDivergenceMarkers(macdDiv, data);
+    CHART_SEL = {
+      data, ind, n, matches, bearMatches,
+      div: divMarks,
+      divSide: (divMarks.groups.top.points.length ? 'top' : 'bottom'),
+      mode: 'pattern',
+      pid: dominant ? dominant.id : (best ? best.id : null),
+      dir: dominant ? dominant.type : 'bull',
+    };
+    applySelection(true);
   }, 50);
 }
 
-// 图表标注：主导形态的关键点 + Python 线段（颈线 / 平台线，可倾斜）+ 目标 / 止损水平线；MACD 背离点为技术补充。
-function buildChartMarkers(offline, bestDetail, bestConfirmed, bestType, macdDiv) {
-  const mergedMarkers = { points: [], lines: [], segments: [] };
-  if (!offline && bestDetail && bestDetail.markers) {
-    const baseColor = bestConfirmed ? (bestType === 'bear' ? '#2ecc71' : '#e74c3c') : '#8899aa';
-    bestDetail.markers.points.forEach(p => mergedMarkers.points.push({ ...p, color: p.color || baseColor }));
-    (bestDetail.markers.segments || []).forEach(sg => mergedMarkers.segments.push({ ...sg }));
-    // 目标 / 止损水平线：目标蓝、止损橙红
-    bestDetail.markers.lines.forEach(l => mergedMarkers.lines.push({ ...l, color: l.color || '#f39c12' }));
+// 单个形态的图表标注（点位颜色随方向/是否确认；未确认用灰色）
+function buildPatternMarkers(match, confirmed, type) {
+  const out = { points: [], lines: [], segments: [] };
+  if (!match || !match.markers) return out;
+  const baseColor = confirmed ? (type === 'bear' ? '#2ecc71' : '#e74c3c') : '#8899aa';
+  (match.markers.points || []).forEach(p => out.points.push({ ...p, color: p.color || baseColor }));
+  (match.markers.segments || []).forEach(sg => out.segments.push({ ...sg }));
+  // 目标 / 止损水平线：目标蓝、止损橙红
+  (match.markers.lines || []).forEach(l => out.lines.push({ ...l, color: l.color || '#f39c12' }));
+  return out;
+}
+
+// MACD 背离标注：沿用页面现有判定（detectMACDDivergence），单独标成“技术辅助”，不显示为已确认反转信号。
+// marks 记录到底是哪条指标没跟随（dif / macd），指标图上按它落点，避免“说明说柱子、图上却画在 DIF”。
+function buildDivergenceMarkers(macdDiv, data) {
+  // 顶背离与底背离各自成组：点哪一对，清单与放大就只跟哪一对（两组同时存在时不能混在一起）
+  const out = {
+    points: [], segments: [],
+    groups: { top: { points: [], segments: [] }, bottom: { points: [], segments: [] } },
+  };
+  const dateAt = idx => (data && data[idx] && data[idx].date) || '';
+  const _pushDiv = (pts, top) => {
+    if (!pts || pts.length < 2) return;
+    const side = top ? 'top' : 'bottom';
+    const [a, b] = pts;
+    // 背离条件与 detectMACDDivergence 完全一致：价格创新高/新低，但 DIF 或 MACD 柱未跟随。
+    const difNoNew = top ? (b.dif < a.dif) : (b.dif > a.dif);      // true = 未创新高/新低
+    const macdNoNew = top ? (b.macd < a.macd) : (b.macd > a.macd);
+    const marks = [];
+    if (difNoNew) marks.push('dif');
+    if (macdNoNew) marks.push('macd');
+    if (!marks.length) marks.push('dif');   // 理论上不会发生；兜底仍落在 DIF，避免无标记
+    const lagged = marks.map(m => m === 'dif' ? 'DIF' : 'MACD柱').join('、');
+    pts.forEach((p, i) => {
+      const pt = {
+        idx: p.idx,
+        price: p.price,
+        side,
+        label: `${top ? '背离高点' : '背离低点'}${i + 1}`,
+        short: `${top ? '顶' : '底'}背${i + 1}`,
+        date: dateAt(p.idx),
+        dif: _isNum(p.dif) ? p.dif : null,
+        macd: _isNum(p.macd) ? p.macd : null,
+        marks,
+        desc: `${top ? '价格创新高但' : '价格创新低但'}${lagged}未跟随，判定为${top ? '顶' : '底'}背离（技术辅助信号，非已确认反转）`,
+        kind: 'divergence',
+        color: top ? '#9b59b6' : '#e67e22',
+      };
+      out.points.push(pt);
+      out.groups[side].points.push(pt);
+    });
+    const seg = {
+      idx1: a.idx, price1: a.price, idx2: b.idx, price2: b.price,
+      label: '', color: top ? '#9b59b6' : '#e67e22', dashed: true, kind: 'divergence'
+    };
+    out.segments.push(seg);
+    out.groups[side].segments.push(seg);
+  };
+  _pushDiv(macdDiv && macdDiv.topPoints, true);
+  _pushDiv(macdDiv && macdDiv.bottomPoints, false);
+  return out;
+}
+
+// 图表标注：指定形态的关键点 + Python 线段（颈线 / 平台线，可倾斜）+ 目标 / 止损水平线；MACD 背离点为技术补充。
+function buildChartMarkers(offline, bestDetail, bestConfirmed, bestType, macdDiv, data) {
+  const pm = (!offline && bestDetail) ? buildPatternMarkers(bestDetail, bestConfirmed, bestType)
+    : { points: [], lines: [], segments: [] };
+  const dm = buildDivergenceMarkers(macdDiv, data);
+  return {
+    points: pm.points.concat(dm.points),
+    lines: pm.lines,
+    segments: pm.segments.concat(dm.segments),
+  };
+}
+
+// ============ 形态点位详情：点一下看日期/价格，按需放大 ============
+// 说明：点位全部来自 Python Core 的 key_points（点名/日期/价格/成因），前端只做展示与聚焦，不重算形态。
+function _pointDetailHtml(pt) {
+  const aux = pt.kind === 'divergence';
+  const rows = [
+    `<div class="t">${pt.label || pt.short || ''}${aux ? '<span class="aux">技术辅助</span>' : ''}</div>`,
+    `<div>日期：<b>${pt.date || '—'}</b>　价格：<b>${Number(pt.price).toFixed(2)}</b></div>`
+  ];
+  if (aux && pt.dif != null) {
+    rows.push(`<div>当日 DIF：<b>${Number(pt.dif).toFixed(4)}</b>${pt.macd != null ? `　MACD柱：<b>${Number(pt.macd).toFixed(4)}</b>` : ''}</div>`);
   }
-  if (macdDiv && macdDiv.topPoints && macdDiv.topPoints.length >= 2) {
-    macdDiv.topPoints.forEach((p, i) => mergedMarkers.points.push({ idx: p.idx, price: p.price, label: i===0?'背离高点1':'背离高点2', color: '#9b59b6' }));
+  if (pt.desc) rows.push(`<div style="color:#8899aa;margin-top:4px;">${pt.desc}</div>`);
+  return rows.join('');
+}
+
+// 图下点位清单：手机上也点得准，不依赖点中小圆点
+// points: 点位数组（只放“当前所选”这一组，避免清单与放大目标不一致）
+// label:  当前所选形态名，显示在标题后
+function renderPointList(points, label) {
+  const box = document.getElementById('pointList');
+  if (!box) return;
+  const src = Array.isArray(points) ? points : (points && points.points ? points.points : []);
+  const pts = src.slice().sort((a, b) => a.idx - b.idx);
+  box.__pts = pts;
+  const title = document.getElementById('pointListTitle');
+  if (title) title.textContent = label ? '· ' + label : '';
+  if (!pts.length) {
+    box.innerHTML = '<div style="font-size:13px;color:#556677;">该形态当前没有可标注的关键点。</div>';
+    return;
   }
-  if (macdDiv && macdDiv.bottomPoints && macdDiv.bottomPoints.length >= 2) {
-    macdDiv.bottomPoints.forEach((p, i) => mergedMarkers.points.push({ idx: p.idx, price: p.price, label: i===0?'背离低点1':'背离低点2', color: '#e67e22' }));
+  box.innerHTML = pts.map((pt, i) => `
+    <div class="point-row" data-i="${i}" onclick="showPointDetail(${i})">
+      <span class="dot" style="background:${pt.color || '#e74c3c'}"></span>
+      <span class="nm">${pt.label || pt.short || ''}</span>
+      ${pt.kind === 'divergence' ? '<span style="font-size:10px;color:#e67e22;border:1px solid #e67e22;border-radius:4px;padding:0 4px;">技术辅助</span>' : ''}
+      <span class="dt">${pt.date || '—'}</span>
+      <span class="pr">${Number(pt.price).toFixed(2)}</span>
+    </div>`).join('');
+}
+
+function redrawChart(id) {
+  const c = document.getElementById(id);
+  if (!c || !c.__ctx || !c.__view) return;
+  const { data, ind, markers } = c.__ctx;
+  drawKline(c, data, ind, c.__view.startIdx, c.__view.endIdx, true, markers, { highlightIdx: c.__view.highlightIdx });
+}
+
+function _updateRangeHint(id) {
+  const c = document.getElementById(id);
+  const hint = document.getElementById('chartRangeHint');
+  if (!c || !hint || !c.__view) return;
+  const n = (c.__ctx && c.__ctx.n) || 0;
+  hint.textContent = (c.__view.startIdx === 0 && c.__view.endIdx >= n)
+    ? `显示全部 ${n} 根`
+    : `聚焦第 ${c.__view.startIdx + 1}–${c.__view.endIdx} 根（共 ${n} 根）`;
+}
+
+function _hideDetail() {
+  const detail = document.getElementById('pointDetail');
+  if (detail) { detail.style.display = 'none'; detail.innerHTML = ''; }
+  const box = document.getElementById('pointList');
+  if (box && box.querySelectorAll) {
+    Array.prototype.forEach.call(box.querySelectorAll('.point-row'), el => el.classList.remove('sel'));
   }
-  return mergedMarkers;
+}
+
+function showPointDetail(i) {
+  const box = document.getElementById('pointList');
+  const detail = document.getElementById('pointDetail');
+  if (!box || !box.__pts || !box.__pts[i] || !detail) return;
+  const pt = box.__pts[i];
+  detail.innerHTML = _pointDetailHtml(pt);
+  detail.style.display = 'block';
+  Array.prototype.forEach.call(box.querySelectorAll('.point-row'), (el, k) => el.classList.toggle('sel', k === i));
+  if (detail.scrollIntoView) detail.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  // 两张图同步高亮同一天的点（若该点在当前可视范围内）
+  ['chartFull', 'chart60'].forEach(id => {
+    const c = document.getElementById(id);
+    if (c && c.__ctx && c.__view) { c.__view.highlightIdx = pt.idx; redrawChart(id); }
+  });
+}
+
+// 直接按点位对象展示（点到图上不在清单里的点时用）
+function showPointDetailFor(pt) {
+  const detail = document.getElementById('pointDetail');
+  if (!detail || !pt) return;
+  detail.innerHTML = _pointDetailHtml(pt);
+  detail.style.display = 'block';
+  if (detail.scrollIntoView) detail.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  ['chartFull', 'chart60'].forEach(id => {
+    const c = document.getElementById(id);
+    if (c && c.__ctx && c.__view) { c.__view.highlightIdx = pt.idx; redrawChart(id); }
+  });
+}
+
+// ---------- 选定形态：默认主导形态，点卡片 / 背离点后跟随所选 ----------
+function _patternName(pid) {
+  const all = (typeof PATTERNS !== 'undefined' ? PATTERNS : []).concat(typeof BEAR_PATTERNS !== 'undefined' ? BEAR_PATTERNS : []);
+  const hit = all.find(p => p.id === pid);
+  return hit ? hit.name : (pid || '');
+}
+
+function selectionLabel() {
+  const S = CHART_SEL;
+  if (!S) return '';
+  if (S.mode === 'divergence') {
+    return `MACD ${S.divSide === 'top' ? '顶' : '底'}背离（技术辅助）`;
+  }
+  return _patternName(S.pid);
+}
+
+// 当前所选形态的标注（背离组 = 只有背离点；形态组 = 该形态点位 + 线段 + 目标/止损）
+function _selectedGroup() {
+  const S = CHART_SEL;
+  if (!S) return { points: [], segments: [], lines: [] };
+  if (S.mode === 'divergence') {
+    const g = (S.div.groups && S.div.groups[S.divSide]) || null;
+    return g ? { points: g.points, segments: g.segments, lines: [] }
+      : { points: S.div.points, segments: S.div.segments, lines: [] };
+  }
+  const bag = S.dir === 'bear' ? S.bearMatches : S.matches;
+  const m = S.pid ? bag[S.pid] : null;
+  return m ? buildPatternMarkers(m, m.__confirmed, m.__dir) : { points: [], segments: [], lines: [] };
+}
+
+function applySelection(resetView) {
+  const S = CHART_SEL;
+  if (!S) return;
+  const group = _selectedGroup();
+  // 背离点始终两组都画（顶紫/底橙），这样点开一组后仍能点另一组切回去；
+  // 选中态只决定清单标题与放大范围，不隐藏另一组点位。
+  const divPts = S.div.points || [];
+  const drawPoints = [];
+  const seenPt = {};
+  group.points.concat(divPts).forEach(pt => {
+    const k = `${pt.kind}|${pt.idx}|${pt.side || ''}`;
+    if (seenPt[k]) return;
+    seenPt[k] = 1;
+    drawPoints.push(pt);
+  });
+  const markers = {
+    points: drawPoints,
+    segments: S.mode === 'divergence' ? (S.div.segments || []) : (group.segments || []).concat(S.div.segments || []),
+    lines: group.lines || [],
+  };
+  const cf = document.getElementById('chartFull'), c6 = document.getElementById('chart60');
+  if (!cf || !c6) return;
+  if (resetView || !cf.__view) cf.__view = { startIdx: 0, endIdx: S.n, highlightIdx: null };
+  if (resetView || !c6.__view) c6.__view = { startIdx: Math.max(0, S.n - 60), endIdx: S.n, highlightIdx: null };
+  drawKline(cf, S.data, S.ind, cf.__view.startIdx, cf.__view.endIdx, true, markers);
+  drawKline(c6, S.data, S.ind, c6.__view.startIdx, c6.__view.endIdx, true, markers);
+  // 放大只跟随“所选组”，不会跳去主导形态；背离也只框点中的那对，不把另一组一起框进来
+  cf.__zoomPts = group.points;
+  c6.__zoomPts = group.points;
+  attachChartClicks(cf);
+  attachChartClicks(c6);
+  renderPointList(group.points, selectionLabel());
+  updateSelectionUi();
+  _updateRangeHint('chartFull');
+}
+
+function updateSelectionUi() {
+  const S = CHART_SEL;
+  if (!S) return;
+  const items = document.getElementById('resultArea');
+  const nodes = (items && items.querySelectorAll) ? items.querySelectorAll('.match-item') : [];
+  Array.prototype.forEach.call(nodes, el => {
+    const on = S.mode === 'pattern'
+      && el.getAttribute('data-pid') === S.pid
+      && el.getAttribute('data-dir') === S.dir;
+    el.classList.toggle('sel', on);
+  });
+  const title = document.getElementById('pointListTitle');
+  if (title) title.textContent = '· ' + selectionLabel();
+}
+
+// 点形态卡片（含主导形态）→ 清单与放大范围切到该形态
+function selectPattern(pid, dir) {
+  if (!CHART_SEL || !pid) return;
+  CHART_SEL.mode = 'pattern';
+  CHART_SEL.pid = pid;
+  CHART_SEL.dir = dir === 'bear' ? 'bear' : 'bull';
+  applySelection(true);
+  _hideDetail();
+}
+
+// 点背离点 → 清单与放大范围切到背离
+function selectDivergence(side) {
+  if (!CHART_SEL) return false;
+  const g = CHART_SEL.div.groups || {};
+  const pick = (side === 'top' || side === 'bottom') ? side
+    : ((g.top && g.top.points.length) ? 'top' : 'bottom');
+  if (!g[pick] || !g[pick].points.length) return false;
+  CHART_SEL.mode = 'divergence';
+  CHART_SEL.divSide = pick;
+  applySelection(true);
+  _hideDetail();
+  return true;
+}
+
+function zoomToPattern(id) {
+  const c = document.getElementById(id);
+  if (!c || !c.__ctx || !c.__view) return;
+  const n = c.__ctx.n;
+  // 只框当前所选这一组（形态或背离），不退回主导形态
+  const use = c.__zoomPts || [];
+  if (!use.length) return;
+  let lo = Math.min.apply(null, use.map(p => p.idx));
+  let hi = Math.max.apply(null, use.map(p => p.idx));
+  const pad = 8;
+  lo = Math.max(0, lo - pad);
+  hi = Math.min(n, hi + pad + 1);
+  if (hi - lo < 20) { lo = Math.max(0, Math.min(n - 20, lo)); hi = Math.min(n, lo + 20); }
+  c.__view = { startIdx: lo, endIdx: hi, highlightIdx: c.__view.highlightIdx };
+  redrawChart(id);
+  _updateRangeHint(id);
+}
+
+function resetZoom(id) {
+  const c = document.getElementById(id);
+  if (!c || !c.__ctx || !c.__view) return;
+  c.__view = { startIdx: 0, endIdx: c.__ctx.n, highlightIdx: null };
+  redrawChart(id);
+  _updateRangeHint(id);
+}
+
+// 画布点击命中：取最近的可见关键点（半径 16px，方便手指点）
+function attachChartClicks(canvas) {
+  canvas.style.cursor = 'pointer';
+  canvas.onclick = ev => {
+    const ctx = canvas.__ctx;
+    if (!ctx || !ctx.hits || !ctx.hits.length) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = ev.clientX - rect.left, y = ev.clientY - rect.top;
+    let best = null, bestD = Infinity;
+    ctx.hits.forEach(h => {
+      const d = Math.sqrt((h.x - x) * (h.x - x) + (h.y - y) * (h.y - y));
+      if (d <= h.r && d < bestD) { best = h; bestD = d; }
+    });
+    if (!best) return;
+    // 点到背离点：先切到该点所在的顶/底背离组（清单与放大范围跟着变），再展示该点
+    if (best.pt.kind === 'divergence' && CHART_SEL) {
+      const side = best.pt.side || null;
+      const needSwitch = CHART_SEL.mode !== 'divergence' || (side && CHART_SEL.divSide !== side);
+      if (needSwitch && selectDivergence(side)) { showPointDetailFor(best.pt); return; }
+    }
+    const box = document.getElementById('pointList');
+    let i = -1;
+    if (box && box.__pts) {
+      i = box.__pts.findIndex(x => x.idx === best.pt.idx && x.kind === best.pt.kind);
+    }
+    if (i >= 0) showPointDetail(i);
+    else showPointDetailFor(best.pt);   // 图上有点但不在当前清单（如残留视角），直接展示
+  };
 }
 
 // ============ 自选股池管理（localStorage持久化） ============
@@ -4021,11 +4544,9 @@ if (urlCode && isValidCode(urlCode)) {
   setTimeout(() => doAnalyze(), 300);
 }
 window.addEventListener('resize', () => {
-  const cf = document.getElementById('chartFull');
-  const c6 = document.getElementById('chart60');
-  if (cf && c6) {
-    // 重新渲染需要数据，简单处理：不重绘
-  }
+  // 按当前视图范围重画（保留缩放与高亮），不再只是空处理
+  redrawChart('chartFull');
+  redrawChart('chart60');
 });
 </script>
 </body>

@@ -1895,55 +1895,85 @@ function drawKline(canvas, data, ind, startIdx, endIdx, showMA, markers, opts) {
     });
     // 关键点（左底、右底、左肩、头部、右肩等）：只画短标签，完整日期/价格/说明点一下再看
     if (markers.points) {
-      const placedLabels = [];   // 已放标签的矩形，用于避让（头肩底左肩/左颈线点常常挨得很近）
+      const placedLabels = [];   // 已放标签的矩形（用于标签之间避让）
       canvas.__labelRects = placedLabels;
+      const vis = [];            // 当前可见关键点
       markers.points.forEach(pt => {
         const localIdx = pt.idx - startIdx;
         if (localIdx < 0 || localIdx >= slice.length) return;
         const x = padL + localIdx * cw + cw / 2;
         const y = padT + (maxP - pt.price) / pRange * priceH;
         if (y < padT - 10 || y > padT + priceH + 10) return;
-        const color = pt.color || '#e74c3c';
-        const isSel = highlight === pt.idx;
-        // 画圆圈（选中时加粗并描一圈高亮）
+        vis.push({ x, y, pt });
+      });
+      // 先画圆圈，再放标签：放标签时要避开所有圆圈，避免手机上标签压住点位
+      vis.forEach(v => {
+        const color = v.pt.color || '#e74c3c';
+        const isSel = highlight === v.pt.idx;
         ctx.strokeStyle = color;
         ctx.lineWidth = isSel ? 3 : 2;
         ctx.beginPath();
-        ctx.arc(x, y, isSel ? 8 : 6, 0, Math.PI * 2);
+        ctx.arc(v.x, v.y, isSel ? 8 : 6, 0, Math.PI * 2);
         ctx.stroke();
         if (isSel) {
           ctx.strokeStyle = '#ffffff';
           ctx.lineWidth = 1;
           ctx.beginPath();
-          ctx.arc(x, y, 11, 0, Math.PI * 2);
+          ctx.arc(v.x, v.y, 11, 0, Math.PI * 2);
           ctx.stroke();
         }
         ctx.fillStyle = color;
         ctx.beginPath();
-        ctx.arc(x, y, 2.5, 0, Math.PI * 2);
+        ctx.arc(v.x, v.y, 2, 0, Math.PI * 2);
         ctx.fill();
-        // 标签：按文字实际宽度画底框，避免“左颈”“背1”这类标签被固定宽度截断
-        const text = pt.short || pt.label || '';
+      });
+      // 圆圈（含选中高亮环）占用的矩形；标签不得与之相交
+      const markerBoxes = vis.map(v => ({ x: v.x, y: v.y, w: 24, h: 24 }));
+      const overlaps = (a, b) => Math.abs(a.x - b.x) < (a.w + b.w) / 2 + 1 && Math.abs(a.y - b.y) < (a.h + b.h) / 2 + 1;
+      vis.forEach(v => {
+        const { x, y, pt } = v;
+        const color = pt.color || '#e74c3c';
         ctx.font = 'bold 10px sans-serif';
         ctx.textAlign = 'center';
+        const text = pt.short || pt.label || '';
         const tw = Math.max(22, ctx.measureText(text).width + 10);
-        let labelY = y - 12 < padT + 5 ? y + 18 : y - 10;
-        // 避让：与已放标签重叠时上下错开，最多 4 次；仍冲突就保留（不隐藏点位）
-        const hitsRect = ly => placedLabels.some(r => Math.abs(r.x - x) < (r.w + tw) / 2 + 2 && Math.abs(r.y - ly) < 14);
-        for (let k = 0; k < 4 && hitsRect(labelY); k++) {
-          const up = y - 12 - 14 * (k + 1);
-          const down = y + 18 + 14 * (k + 1);
-          labelY = (up >= padT + 8) ? up : down;
-          if (labelY > padT + priceH - 2) labelY = Math.max(padT + 8, up);
+        const boxH = 13;
+        // 候选位置：先上后下，逐步拉开；都放不下再退回默认位置
+        const offsets = [-17, -31, -45, -59, -73, -87, -101, 24, 38, 52, 66, 80];
+        const cands = offsets.map(dy => ({ x, y: y + dy, w: tw, h: boxH }));
+        const free = cand => cand.y - boxH / 2 >= padT + 2 && cand.y + boxH / 2 <= padT + priceH + 2
+          && !placedLabels.some(r => overlaps(cand, r))
+          && !markerBoxes.some(m => overlaps(cand, m));
+        let chosen = cands.find(free) || null;
+        // 极端拥挤（手机上 5 个点挤在几十像素内）时，整体扫描一个空位，宁可拉远也不压点
+        if (!chosen) {
+          for (let cy = padT + 8; cy <= padT + priceH - 8 && !chosen; cy += 6) {
+            const cand = { x, y: cy, w: tw, h: boxH };
+            if (free(cand)) chosen = cand;
+          }
         }
-        placedLabels.push({ x, y: labelY, w: tw, text });
+        if (!chosen) chosen = { x, y: Math.max(padT + 8, Math.min(padT + priceH - 8, y - 17)), w: tw, h: boxH };
+        placedLabels.push({ x: chosen.x, y: chosen.y, w: chosen.w, h: boxH, text });
+        // 标签被挤得较远时，用一条细虚线指回自己的圆圈，避免认错点
+        if (Math.abs(chosen.y - y) > 24) {
+          ctx.strokeStyle = color;
+          ctx.globalAlpha = 0.55;
+          ctx.lineWidth = 0.8;
+          ctx.setLineDash([2, 3]);
+          ctx.beginPath();
+          ctx.moveTo(x, y + (chosen.y < y ? -7 : 7));
+          ctx.lineTo(x, chosen.y + (chosen.y < y ? boxH / 2 : -boxH / 2));
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.globalAlpha = 1;
+        }
         ctx.fillStyle = '#0f1419';
-        ctx.fillRect(x - tw / 2, labelY - 9, tw, 13);
+        ctx.fillRect(chosen.x - tw / 2, chosen.y - boxH / 2, tw, boxH);
         ctx.strokeStyle = color;
         ctx.lineWidth = 0.8;
-        ctx.strokeRect(x - tw / 2, labelY - 9, tw, 13);
+        ctx.strokeRect(chosen.x - tw / 2, chosen.y - boxH / 2, tw, boxH);
         ctx.fillStyle = color;
-        ctx.fillText(text, x, labelY);
+        ctx.fillText(text, chosen.x, chosen.y + 3.5);
         // 命中区：以圆圈为中心，半径放宽便于手机上点
         hits.push({ x, y, r: 16, pt });
       });

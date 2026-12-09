@@ -404,9 +404,40 @@ function matchOf(p, doc, pid) {
         for (let j = i + 1; j < rects.length; j++) {
           const a = rects[i], b = rects[j];
           const xOverlap = Math.abs(a.x - b.x) < (a.w + b.w) / 2 - 0.5;
-          const yOverlap = Math.abs(a.y - b.y) < 13;
+          const yOverlap = Math.abs(a.y - b.y) < (a.h + b.h) / 2 - 0.5;
           assert.ok(!(xOverlap && yOverlap), `宽 ${width}：标签「${a.text}」与「${b.text}」重叠`);
         }
+      }
+      // 标签也不能压住圆圈（手机上点位挤在一起时最容易出现）
+      const pts = Array.from(cv.__ctx.hits);
+      rects.forEach(r => pts.forEach(h => {
+        const covers = Math.abs(r.x - h.x) < (r.w + 24) / 2 - 0.5 && Math.abs(r.y - h.y) < (r.h + 24) / 2 - 0.5;
+        assert.ok(!covers, `宽 ${width}：标签「${r.text}」压住了 ${h.pt.label} 的点位圆圈`);
+      }));
+    }
+  });
+
+  await test('手机 329 宽（390 屏减左右留白）：W底 3 个挨得极近的标签也不压点、不互压', () => {
+    const p = page();
+    const doc = DOCS.base_002436;
+    const data = p.x.docToV4Data(doc);
+    const { m } = matchOf(p, doc, 'w_bottom');
+    const cv = recordingCanvas();
+    cv.getBoundingClientRect = () => ({ width: 329, height: 398, left: 0, top: 0 });
+    p.x.drawKline(cv, data, p.x.coreIndicatorsFromDoc(doc), 0, data.length, false,
+      { points: m.markers.points, segments: [], lines: [] });
+    const rects = Array.from(cv.__labelRects || []);
+    assert.strictEqual(rects.length, 3);
+    const pts = Array.from(cv.__ctx.hits);
+    rects.forEach(r => pts.forEach(h => {
+      const covers = Math.abs(r.x - h.x) < (r.w + 24) / 2 - 0.5 && Math.abs(r.y - h.y) < (r.h + 24) / 2 - 0.5;
+      assert.ok(!covers, `手机宽：标签「${r.text}」压住了 ${h.pt.label} 的圆圈`);
+    }));
+    for (let i = 0; i < rects.length; i++) {
+      for (let j = i + 1; j < rects.length; j++) {
+        const a = rects[i], b = rects[j];
+        assert.ok(!(Math.abs(a.x - b.x) < (a.w + b.w) / 2 - 0.5 && Math.abs(a.y - b.y) < (a.h + b.h) / 2 - 0.5),
+          `手机宽：标签「${a.text}」与「${b.text}」重叠`);
       }
     }
   });

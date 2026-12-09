@@ -5,7 +5,7 @@ on:
     branches: [ main, develop, 'feature/**', 'bugfix/**', 'paios/**', 'v5/**', 'v6/**' ]
   pull_request:
     # V6 主线的 PR 无论分支名是否以 v6/ 开头都要跑 CI（PR #72 曾因分支名未触发）
-    branches: [ main, 'v6/web-recovery-stable' ]
+    branches: [ main, 'v6/web-recovery-stable', 'v6/a-share-live', 'v6/a-share-stable' ]
 
 jobs:
   python-tests:

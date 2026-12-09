@@ -22,7 +22,7 @@ const { loadPage, recordingCanvas, ROOT } = require('./v4_page_harness');
 const EXPORTS = ['docToV4Data', 'renderAnalysis', 'pyToV4Match', 'buildChartMarkers', 'drawKline',
   'zoomToPattern', 'resetZoom', 'showPointDetail', 'renderPointList', 'attachChartClicks',
   'latestInstance', 'pickDominant', 'selectPattern', 'selectDivergence', 'buildDivergenceMarkers',
-  'buildPatternMarkers', 'coreIndicatorsFromDoc'];
+  'buildPatternMarkers', 'coreIndicatorsFromDoc', 'resetZoom'];
 
 const PY = process.env.PYTHON || 'python3';
 const DOCS = JSON.parse(execFileSync(PY, [path.join(ROOT, 'tests', 'v6', 'r67_make_docs.py')],
@@ -408,6 +408,113 @@ function matchOf(p, doc, pid) {
           assert.ok(!(xOverlap && yOverlap), `宽 ${width}：标签「${a.text}」与「${b.text}」重叠`);
         }
       }
+    }
+  });
+
+
+  // ---------- P2-c. 顶背离与底背离同时存在：按组选中，不混在一起 ----------
+  await test('P2-c 顶/底背离同时存在：点底背离只选底组（标题、清单、放大都不带顶组）', async () => {
+    const p = page();
+    const doc = DOCS.base_002436;
+    const data = p.x.docToV4Data(doc);
+    const div = {
+      topDivergence: 40, bottomDivergence: 45, detail: '顶底背离',
+      topPoints: [
+        { idx: 30, price: data[30].high, dif: 0.90, macd: 0.65 },
+        { idx: 55, price: data[55].high * 1.02, dif: 0.40, macd: 0.35 },
+      ],
+      bottomPoints: [
+        { idx: 150, price: data[150].low, dif: -0.90, macd: -0.70 },
+        { idx: 225, price: data[225].low * 0.95, dif: -0.35, macd: -0.30 },
+      ],
+    };
+    p.sandbox.detectMACDDivergence = () => div;
+    p.x.renderAnalysis({ name: doc.name, code: doc.code, data }, null, null, { doc });
+    for (const fn of p.timeouts.splice(0)) await fn();
+
+    const cf = p.sandbox.document.getElementById('chartFull');
+    const list = p.sandbox.document.getElementById('pointList');
+    const title = p.sandbox.document.getElementById('pointListTitle');
+    const divHits = () => Array.from(cf.__ctx.hits).filter(h => h.pt.kind === 'divergence');
+    assert.strictEqual(divHits().length, 4, '顶底各两点都应画在图上');
+
+    // 点底背离（idx 150）
+    let hit = divHits().find(h => h.pt.idx === 150);
+    cf.onclick({ clientX: hit.x, clientY: hit.y });
+    assert.ok(String(title.textContent).includes('底背离'), '标题应为底背离，实际：' + title.textContent);
+    assert.ok(!String(title.textContent).includes('顶背离'), '标题不应混入顶背离');
+    assert.deepStrictEqual(Array.from(list.__pts, x => x.idx), [150, 225], '清单只列底背离两点');
+    p.x.zoomToPattern('chartFull');
+    let v = cf.__view;
+    assert.ok(v.startIdx <= 150 && v.endIdx > 225, '放大应覆盖底背离两点');
+    assert.ok(v.startIdx > 55, `放大不应把顶背离（30/55）框进来，实际起点 ${v.startIdx}`);
+
+    // 回全图后再点顶背离（idx 30）→ 切到顶组
+    p.x.resetZoom('chartFull');
+    assert.strictEqual(cf.__view.startIdx, 0, '回全图后起点归零');
+    hit = divHits().find(h => h.pt.idx === 30);
+    cf.onclick({ clientX: hit.x, clientY: hit.y });
+    assert.ok(String(title.textContent).includes('顶背离'), '标题应切到顶背离，实际：' + title.textContent);
+    assert.deepStrictEqual(Array.from(list.__pts, x => x.idx), [30, 55], '清单只列顶背离两点');
+    p.x.zoomToPattern('chartFull');
+    v = cf.__view;
+    assert.ok(v.startIdx <= 30 && v.endIdx > 55, '放大应覆盖顶背离两点');
+    assert.ok(v.endIdx <= 150, `放大不应把底背离（150/225）框进来，实际终点 ${v.endIdx}`);
+  });
+
+  // ---------- 标签宽度必须是有限正数（防止 NaN 造成假通过） ----------
+  await test('标签宽度：measureText 返回有限正数，标签矩形宽度有效且不小于文字宽度', () => {
+    const p = page();
+    const doc = DOCS.hs_002594;
+    const data = p.x.docToV4Data(doc);
+    const ind = p.x.coreIndicatorsFromDoc(doc);
+    const { m } = matchOf(p, doc, 'hs_bottom');
+    const cv = recordingCanvas();
+    p.x.drawKline(cv, data, ind, 0, data.length, false,
+      { points: m.markers.points, segments: [], lines: [] });
+
+    const measures = cv.calls.filter(c => c.op === 'measureText');
+    assert.ok(measures.length >= 5, '每个关键点都应量一次文字宽度');
+    measures.forEach(c => {
+      assert.ok(Number.isFinite(c.width) && c.width > 0, `measureText 宽度无效：${c.width}（文字「${c.args[0]}」）`);
+    });
+    const rects = Array.from(cv.__labelRects || []);
+    assert.strictEqual(rects.length, 5);
+    rects.forEach(r => {
+      assert.ok(Number.isFinite(r.w) && r.w > 0, `标签宽度应为有限正数，实际 ${r.w}`);
+      assert.ok(r.w >= String(r.text).length * 8, `标签框 ${r.w} 应容得下文字「${r.text}」`);
+    });
+  });
+
+  // ---------- DIF 与 MACD 柱同值：大小图形叠放，两个都看得见 ----------
+  await test('P2-b DIF 与 MACD 柱同值：大空心圆套小方块，落点仍在真实数值上', () => {
+    const p = page();
+    const data = p.x.docToV4Data(DOCS.base_002436);
+    const same = {
+      topPoints: [],
+      bottomPoints: [
+        { idx: 60, price: data[60].low, dif: -0.90, macd: -0.90 },
+        { idx: 130, price: data[130].low * 0.97, dif: -0.40, macd: -0.40 },
+      ],
+    };
+    const dm = p.x.buildDivergenceMarkers(same, data);
+    dm.points.forEach(pt => assert.deepStrictEqual(Array.from(pt.marks), ['dif', 'macd'], '两条都未跟随'));
+
+    const cv = recordingCanvas();
+    p.x.drawKline(cv, data, p.x.coreIndicatorsFromDoc(DOCS.base_002436), 0, data.length, false, dm);
+    const marks = Array.from(cv.__macdMarks || []);
+    assert.strictEqual(marks.length, 4, '两个点 × 两条指标 = 4 个标记');
+
+    for (const idx of [60, 130]) {
+      const pair = marks.filter(m => m.idx === idx);
+      assert.strictEqual(pair.length, 2);
+      const cir = pair.find(m => m.indicator === 'dif'), sq = pair.find(m => m.indicator === 'macd');
+      assert.strictEqual(cir.shape.kind, 'circle');
+      assert.strictEqual(sq.shape.kind, 'square');
+      assert.strictEqual(cir.y, sq.y, '同值时两者同一高度，落点未被挪动');
+      assert.strictEqual(cir.value, sq.value, '标记值等于真实 DIF / 柱值');
+      assert.ok(cir.shape.r > sq.shape.r * Math.SQRT2 + 0.5,
+        `空心圆半径 ${cir.shape.r} 应罩住方块四角（半对角 ${(sq.shape.r * Math.SQRT2).toFixed(2)}）`);
     }
   });
 

@@ -2016,15 +2016,18 @@ function drawKline(canvas, data, ind, startIdx, endIdx, showMA, markers, opts) {
           ctx.strokeStyle = pt.color || '#e67e22';
           ctx.fillStyle = pt.color || '#e67e22';
           ctx.lineWidth = 2;
+          let shape = null;
           if (indicator === 'dif') {
-            // DIF 线：空心圆
-            ctx.beginPath(); ctx.arc(x, y, 5, 0, Math.PI * 2); ctx.stroke();
+            // DIF 线：大空心圆（半径 6，能罩住方块的四角）
+            ctx.beginPath(); ctx.arc(x, y, 6, 0, Math.PI * 2); ctx.stroke();
+            shape = { kind: 'circle', r: 6 };
           } else {
-            // MACD 柱：实心方块落在柱顶，和 DIF 的圆圈区分开
-            ctx.fillRect(x - 3.5, y - 3.5, 7, 7);
-            ctx.strokeRect(x - 3.5, y - 3.5, 7, 7);
+            // MACD 柱：小实心方块落在柱顶；与 DIF 同值时正好套在圆圈里，两者都看得见
+            ctx.fillRect(x - 3, y - 3, 6, 6);
+            ctx.strokeRect(x - 3, y - 3, 6, 6);
+            shape = { kind: 'square', r: 3 };
           }
-          macdMarks.push({ indicator, idx: pt.idx, x, y, value: v });
+          macdMarks.push({ indicator, idx: pt.idx, x, y, value: v, shape });
         });
       });
       canvas.__macdMarks = macdMarks;
@@ -2985,9 +2988,11 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
     const cf = document.getElementById('chartFull'), c6 = document.getElementById('chart60');
     if (!cf || !c6) return;
     // 选定态：默认主导形态；点其他形态卡片或背离点后，清单与放大范围跟随所选
+    const divMarks = buildDivergenceMarkers(macdDiv, data);
     CHART_SEL = {
       data, ind, n, matches, bearMatches,
-      div: buildDivergenceMarkers(macdDiv, data),
+      div: divMarks,
+      divSide: (divMarks.groups.top.points.length ? 'top' : 'bottom'),
       mode: 'pattern',
       pid: dominant ? dominant.id : (best ? best.id : null),
       dir: dominant ? dominant.type : 'bull',
@@ -3011,10 +3016,15 @@ function buildPatternMarkers(match, confirmed, type) {
 // MACD 背离标注：沿用页面现有判定（detectMACDDivergence），单独标成“技术辅助”，不显示为已确认反转信号。
 // marks 记录到底是哪条指标没跟随（dif / macd），指标图上按它落点，避免“说明说柱子、图上却画在 DIF”。
 function buildDivergenceMarkers(macdDiv, data) {
-  const out = { points: [], segments: [] };
+  // 顶背离与底背离各自成组：点哪一对，清单与放大就只跟哪一对（两组同时存在时不能混在一起）
+  const out = {
+    points: [], segments: [],
+    groups: { top: { points: [], segments: [] }, bottom: { points: [], segments: [] } },
+  };
   const dateAt = idx => (data && data[idx] && data[idx].date) || '';
   const _pushDiv = (pts, top) => {
     if (!pts || pts.length < 2) return;
+    const side = top ? 'top' : 'bottom';
     const [a, b] = pts;
     // 背离条件与 detectMACDDivergence 完全一致：价格创新高/新低，但 DIF 或 MACD 柱未跟随。
     const difNoNew = top ? (b.dif < a.dif) : (b.dif > a.dif);      // true = 未创新高/新低
@@ -3024,23 +3034,30 @@ function buildDivergenceMarkers(macdDiv, data) {
     if (macdNoNew) marks.push('macd');
     if (!marks.length) marks.push('dif');   // 理论上不会发生；兜底仍落在 DIF，避免无标记
     const lagged = marks.map(m => m === 'dif' ? 'DIF' : 'MACD柱').join('、');
-    pts.forEach((p, i) => out.points.push({
-      idx: p.idx,
-      price: p.price,
-      label: `${top ? '背离高点' : '背离低点'}${i + 1}`,
-      short: `${top ? '顶' : '底'}背${i + 1}`,
-      date: dateAt(p.idx),
-      dif: _isNum(p.dif) ? p.dif : null,
-      macd: _isNum(p.macd) ? p.macd : null,
-      marks,
-      desc: `${top ? '价格创新高但' : '价格创新低但'}${lagged}未跟随，判定为${top ? '顶' : '底'}背离（技术辅助信号，非已确认反转）`,
-      kind: 'divergence',
-      color: top ? '#9b59b6' : '#e67e22',
-    }));
-    out.segments.push({
+    pts.forEach((p, i) => {
+      const pt = {
+        idx: p.idx,
+        price: p.price,
+        side,
+        label: `${top ? '背离高点' : '背离低点'}${i + 1}`,
+        short: `${top ? '顶' : '底'}背${i + 1}`,
+        date: dateAt(p.idx),
+        dif: _isNum(p.dif) ? p.dif : null,
+        macd: _isNum(p.macd) ? p.macd : null,
+        marks,
+        desc: `${top ? '价格创新高但' : '价格创新低但'}${lagged}未跟随，判定为${top ? '顶' : '底'}背离（技术辅助信号，非已确认反转）`,
+        kind: 'divergence',
+        color: top ? '#9b59b6' : '#e67e22',
+      };
+      out.points.push(pt);
+      out.groups[side].points.push(pt);
+    });
+    const seg = {
       idx1: a.idx, price1: a.price, idx2: b.idx, price2: b.price,
       label: '', color: top ? '#9b59b6' : '#e67e22', dashed: true, kind: 'divergence'
-    });
+    };
+    out.segments.push(seg);
+    out.groups[side].segments.push(seg);
   };
   _pushDiv(macdDiv && macdDiv.topPoints, true);
   _pushDiv(macdDiv && macdDiv.bottomPoints, false);
@@ -3165,9 +3182,7 @@ function selectionLabel() {
   const S = CHART_SEL;
   if (!S) return '';
   if (S.mode === 'divergence') {
-    const first = S.div.points[0];
-    const isTop = first && String(first.label).indexOf('高') >= 0;
-    return `MACD ${isTop ? '顶' : '底'}背离（技术辅助）`;
+    return `MACD ${S.divSide === 'top' ? '顶' : '底'}背离（技术辅助）`;
   }
   return _patternName(S.pid);
 }
@@ -3176,7 +3191,11 @@ function selectionLabel() {
 function _selectedGroup() {
   const S = CHART_SEL;
   if (!S) return { points: [], segments: [], lines: [] };
-  if (S.mode === 'divergence') return { points: S.div.points, segments: S.div.segments, lines: [] };
+  if (S.mode === 'divergence') {
+    const g = (S.div.groups && S.div.groups[S.divSide]) || null;
+    return g ? { points: g.points, segments: g.segments, lines: [] }
+      : { points: S.div.points, segments: S.div.segments, lines: [] };
+  }
   const bag = S.dir === 'bear' ? S.bearMatches : S.matches;
   const m = S.pid ? bag[S.pid] : null;
   return m ? buildPatternMarkers(m, m.__confirmed, m.__dir) : { points: [], segments: [], lines: [] };
@@ -3186,11 +3205,20 @@ function applySelection(resetView) {
   const S = CHART_SEL;
   if (!S) return;
   const group = _selectedGroup();
-  // 选形态时仍把背离点画在图上（可点切换）；选背离时只画背离，避免与形态点位混在一起
-  const drawPoints = S.mode === 'divergence' ? group.points : group.points.concat(S.div.points);
+  // 背离点始终两组都画（顶紫/底橙），这样点开一组后仍能点另一组切回去；
+  // 选中态只决定清单标题与放大范围，不隐藏另一组点位。
+  const divPts = S.div.points || [];
+  const drawPoints = [];
+  const seenPt = {};
+  group.points.concat(divPts).forEach(pt => {
+    const k = `${pt.kind}|${pt.idx}|${pt.side || ''}`;
+    if (seenPt[k]) return;
+    seenPt[k] = 1;
+    drawPoints.push(pt);
+  });
   const markers = {
     points: drawPoints,
-    segments: (group.segments || []).concat(S.mode === 'divergence' ? [] : S.div.segments),
+    segments: S.mode === 'divergence' ? (S.div.segments || []) : (group.segments || []).concat(S.div.segments || []),
     lines: group.lines || [],
   };
   const cf = document.getElementById('chartFull'), c6 = document.getElementById('chart60');
@@ -3199,7 +3227,7 @@ function applySelection(resetView) {
   if (resetView || !c6.__view) c6.__view = { startIdx: Math.max(0, S.n - 60), endIdx: S.n, highlightIdx: null };
   drawKline(cf, S.data, S.ind, cf.__view.startIdx, cf.__view.endIdx, true, markers);
   drawKline(c6, S.data, S.ind, c6.__view.startIdx, c6.__view.endIdx, true, markers);
-  // 放大只跟随“所选组”，不会跳去主导形态
+  // 放大只跟随“所选组”，不会跳去主导形态；背离也只框点中的那对，不把另一组一起框进来
   cf.__zoomPts = group.points;
   c6.__zoomPts = group.points;
   attachChartClicks(cf);
@@ -3235,9 +3263,14 @@ function selectPattern(pid, dir) {
 }
 
 // 点背离点 → 清单与放大范围切到背离
-function selectDivergence() {
-  if (!CHART_SEL || !CHART_SEL.div.points.length) return false;
+function selectDivergence(side) {
+  if (!CHART_SEL) return false;
+  const g = CHART_SEL.div.groups || {};
+  const pick = (side === 'top' || side === 'bottom') ? side
+    : ((g.top && g.top.points.length) ? 'top' : 'bottom');
+  if (!g[pick] || !g[pick].points.length) return false;
   CHART_SEL.mode = 'divergence';
+  CHART_SEL.divSide = pick;
   applySelection(true);
   _hideDetail();
   return true;
@@ -3283,9 +3316,11 @@ function attachChartClicks(canvas) {
       if (d <= h.r && d < bestD) { best = h; bestD = d; }
     });
     if (!best) return;
-    // 点到背离点：先切到背离组（清单与放大范围跟着变），再展示该点
-    if (best.pt.kind === 'divergence' && CHART_SEL && CHART_SEL.mode !== 'divergence') {
-      if (selectDivergence()) { showPointDetailFor(best.pt); return; }
+    // 点到背离点：先切到该点所在的顶/底背离组（清单与放大范围跟着变），再展示该点
+    if (best.pt.kind === 'divergence' && CHART_SEL) {
+      const side = best.pt.side || null;
+      const needSwitch = CHART_SEL.mode !== 'divergence' || (side && CHART_SEL.divSide !== side);
+      if (needSwitch && selectDivergence(side)) { showPointDetailFor(best.pt); return; }
     }
     const box = document.getElementById('pointList');
     let i = -1;

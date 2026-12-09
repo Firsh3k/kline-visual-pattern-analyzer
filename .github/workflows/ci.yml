@@ -5,7 +5,8 @@ on:
     branches: [ main, develop, 'feature/**', 'bugfix/**', 'paios/**', 'v5/**', 'v6/**' ]
   pull_request:
     # V6 主线的 PR 无论分支名是否以 v6/ 开头都要跑 CI（PR #72 曾因分支名未触发）
-    branches: [ main, 'v6/web-recovery-stable' ]
+    # 覆盖所有 v6/* 发布分支（含 A 股专用 v6/a-share-stable，PR #88 改 base 后曾因此不触发）
+    branches: [ main, 'v6/**' ]
 
 jobs:
   python-tests:
@@ -147,7 +148,9 @@ jobs:
         python test_backtest_horizons.py
 
   js-syntax-check:
-    runs-on: ubuntu-latest
+    # 固定 24.04：ubuntu-latest 已滚到 26.04，playwright 1.56.1 无法在其上安装 chromium
+    # （基线 45f6e15 在 26.04 上也会红，非本 PR 引入）
+    runs-on: ubuntu-24.04
     # FIR-41：自选股存储的 PostgreSQL 实现用真实数据库验证
     services:
       postgres:
@@ -190,6 +193,10 @@ jobs:
     - name: Run PR 67 R67-1/2/4 tests on the deployed V4 page (adapter / DOM / canvas)
       run: |
         node tests/v6/test_v4_adapter_r67.js
+
+    - name: FIR-50 pattern key-point detail (labels / click / zoom / MACD marks)
+      run: |
+        node tests/v6/test_v4_point_detail.js
 
     - name: Guard - no local JS engine / attention / fallback in deployed V4 page
       run: |

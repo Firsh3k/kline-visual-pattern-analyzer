@@ -565,6 +565,8 @@ async function checkEngineHealth() {
 // ============================================================
 const PY_BULL_IDS = ['w_bottom', 'hs_bottom', 'platform_break', 'ma_bull'];
 const PY_BEAR_IDS = ['m_top', 'hs_top', 'platform_break_down', 'ma_bear'];
+const NECKLINE_PATTERNS_UI = ['w_bottom', 'm_top', 'hs_bottom', 'hs_top'];
+const PLATFORM_PATTERNS_UI = ['platform_break', 'platform_break_down'];
 
 // 7 阶段文案（多 / 空各一套）。failed_break 明确视为失效，绝不给顺势买入/卖出建议。
 const PY_STAGE_TEXT = {
@@ -585,6 +587,28 @@ const PY_STAGE_TEXT = {
     retest:        { t: '反抽确认',   outlook: '跌破后反弹回测颈线压力。', action: '反抽不过颈线应减仓/止损；重新站回颈线则破位失效。' },
     failed_break:  { t: '跌破失败',   outlook: '跌破后又站回颈线，本次破位已失效。', action: '破位失效，不构成看空卖出信号。' },
     complete:      { t: '已完成',     outlook: '该形态已走完目标区间。', action: '信号已兑现，重新评估新的结构。' },
+  },
+};
+
+// A股个股页：阶段只描述结构状态，不使用买入/卖出/止损等操作指令（美股沿用原文案）。
+const A_SHARE_STAGE_TEXT = {
+  bull: {
+    forming:      { t: '构建中',     outlook: '底部结构尚未形成。', action: '结构仍在构建，尚未出现确认条件。' },
+    pre_break:    { t: '突破前夜',   outlook: '底部结构已成型，股价接近颈线但尚未有效突破。', action: '尚未有效突破，不构成确认结论。' },
+    breakout_day: { t: '突破当日',   outlook: '今日首次收盘越过颈线。', action: '是否确认由 Core 的量能与位置条件判定。' },
+    post_break:   { t: '已突破',     outlook: '已有效突破颈线，结构转强。', action: 'Core 阶段为已突破；是否延续由后续行情决定。' },
+    retest:       { t: '回踩确认',   outlook: '突破后回踩颈线附近。', action: '关注 Core 确认状态与颈线位置是否变化。' },
+    failed_break: { t: '突破失败',   outlook: '突破后又跌回颈线内侧，本次突破已失效。', action: '形态已失效，不再构成确认结论。' },
+    complete:     { t: '已完成',     outlook: '该形态已走完目标区间。', action: '结构已完成，等待新的形态。' },
+  },
+  bear: {
+    forming:      { t: '构建中',     outlook: '顶部结构尚未形成。', action: '结构仍在构建，尚未出现确认条件。' },
+    pre_break:    { t: '跌破前夜',   outlook: '顶部结构已成型，股价接近颈线但尚未有效跌破。', action: '尚未有效跌破，不构成确认结论。' },
+    breakout_day: { t: '跌破当日',   outlook: '今日首次收盘跌破颈线。', action: '是否确认由 Core 的量能与位置条件判定。' },
+    post_break:   { t: '已跌破',     outlook: '已有效跌破颈线，结构转弱。', action: 'Core 阶段为已跌破；是否延续由后续行情决定。' },
+    retest:       { t: '反抽确认',   outlook: '跌破后反弹回测颈线压力。', action: '关注 Core 确认状态与颈线位置是否变化。' },
+    failed_break: { t: '跌破失败',   outlook: '跌破后又站回颈线，本次破位已失效。', action: '形态已失效，不再构成确认结论。' },
+    complete:     { t: '已完成',     outlook: '该形态已走完目标区间。', action: '结构已完成，等待新的形态。' },
   },
 };
 
@@ -730,7 +754,7 @@ const SHORT_POINT_LABEL = {
 };
 const POINT_SHORT_MAX = 5;   // 兜底：未知点名截断到 5 字，保持主图可读
 
-function pyToV4Match(inst, sig) {
+function pyToV4Match(inst, sig, isUS) {
   // fail-closed：未知方向 / 阶段 / 类别 / 缺分数一律抛错，不套“构建中”等默认文案（R67-4）
   pyAssert(sig && typeof sig === 'object', `${inst && inst.pattern_id} 缺少信号层数据`);
   const dir = inst.direction;
@@ -749,21 +773,22 @@ function pyToV4Match(inst, sig) {
           action: dir === 'bull' ? '趋势参考：结合价格形态的确认信号再行动。' : '趋势参考：结合价格形态的确认信号再行动。' }
       : { t: '均线未形成该排列', outlook: '均线尚未完成对应排列，暂无趋势性信号。', action: '等待均线排列确认后再行动。' };
   } else {
-    st = { ...PY_STAGE_TEXT[dir][inst.stage] };
+    st = { ...(isUS ? PY_STAGE_TEXT[dir][inst.stage] : A_SHARE_STAGE_TEXT[dir][inst.stage]) };
     if (sig.active && !sig.confirmed) {
       // 阶段处于突破 / 回踩，但 Python 判定未确认（如缩量、已回到颈线内侧）：不给顺势买卖建议
       const why = sig.reasons.map(r => r.text).join('；') || '确认条件未满足';
       st.t = st.t + '（未确认）';
       st.outlook = `Python 判定未确认：${why}。`;
-      st.action = dir === 'bull' ? '未确认，不构成买入依据，观望；等待放量站稳颈线 / 判定线。'
-                                 : '未确认，不构成卖出依据，观望；等待放量跌破并站稳颈线 / 判定线下方。';
+      st.action = isUS
+        ? (dir === 'bull' ? '未确认，不构成买入依据，观望；等待放量站稳颈线 / 判定线。' : '未确认，不构成卖出依据，观望；等待放量跌破并站稳颈线 / 判定线下方。')
+        : 'Core 判定未确认：不构成确认结论，继续观察。';
     }
   }
   const points = [];
-  if (inst.neckline_price != null) points.push({ label: '颈线位', value: Number(inst.neckline_price).toFixed(2) });
-  if (inst.breakout_price != null) points.push({ label: '突破价', value: Number(inst.breakout_price).toFixed(2) });
+  if (inst.neckline_price != null) points.push({ label: PLATFORM_PATTERNS_UI.includes(inst.pattern_id) ? '平台判定线' : '颈线位', value: Number(inst.neckline_price).toFixed(2) });
+  if (inst.breakout_price != null) points.push({ label: (PLATFORM_PATTERNS_UI.includes(inst.pattern_id) && dir === 'bear') ? '破位价' : '突破价', value: Number(inst.breakout_price).toFixed(2) });
   if (inst.target_price != null) points.push({ label: '目标位', value: Number(inst.target_price).toFixed(2) });
-  if (inst.stop_loss != null) points.push({ label: '止损位', value: Number(inst.stop_loss).toFixed(2) });
+  if (inst.stop_loss != null) points.push({ label: '失效参考', value: Number(inst.stop_loss).toFixed(2) });
   // 关键点 idx 基于 doc.bars（与图表同源）；颈线 / 平台线段由 Python 给出两端锚点，前端原样绘制（R67-2）。
   const markers = { points: [], lines: [], segments: [] };
   (inst.key_points || []).forEach(kp => {
@@ -809,7 +834,8 @@ function pyEmptyMatch() {
 function buildMatchesFromDoc(doc) {
   const matches = {};
   const bearMatches = {};
-  const conv = pid => { const x = latestInstance(doc, pid); return x ? pyToV4Match(x.inst, x.sig) : pyEmptyMatch(); };
+  const _usDoc = isUSCode(doc && (doc.code || doc.symbol) || '');
+  const conv = pid => { const x = latestInstance(doc, pid); return x ? pyToV4Match(x.inst, x.sig, _usDoc) : pyEmptyMatch(); };
   PY_BULL_IDS.forEach(pid => { matches[pid] = conv(pid); });
   PY_BEAR_IDS.forEach(pid => { bearMatches[pid] = conv(pid); });
   return { matches, bearMatches };
@@ -830,6 +856,83 @@ function pickStructure(doc, side, matches, bearMatches) {
   if (!ref) return null;
   const m = side === 'bear' ? bearMatches[ref.pattern_id] : matches[ref.pattern_id];
   return { id: ref.pattern_id, m, confirmed: ref.confirmed === true };
+}
+
+// ============ FIR-51 统一形态结论（全页唯一口径 = signals.dominant.overall） ============
+// 前端只把 Python 的结论翻译成文案，不重新排序、不按“多头优先”改写结论。
+function conclusionOf(dominant) {
+  if (!dominant) return { kind: 'none', label: '暂无形态', color: '#8899aa', confirmed: false };
+  if (dominant.confirmed) {
+    return dominant.type === 'bull'
+      ? { kind: 'bull', label: '已确认多头形态', color: '#e74c3c', confirmed: true }
+      : { kind: 'bear', label: '已确认空头形态', color: '#2ecc71', confirmed: true };
+  }
+  return { kind: 'observe', label: '未确认·观察', color: '#f39c12', confirmed: false };
+}
+
+// 反向是否也有已确认形态：只用于提示，不改变 Core 选出的主导形态。
+function oppositeConfirmedOf(doc, dominant) {
+  if (!doc || !dominant || !dominant.confirmed) return null;
+  const side = dominant.type === 'bull' ? 'bear' : 'bull';
+  const pid = doc.signals.dominant[side];
+  if (!pid) return null;
+  return { side, pid, name: _patternName(pid) };
+}
+
+function _num2(v) { return (typeof v === 'number' && Number.isFinite(v)) ? v.toFixed(2) : '未提供'; }
+function _boolText(v, yes, no) { return v === true ? yes : v === false ? no : '未提供'; }
+
+// 确认依据：只读 Core 已返回的 evidence / reasons，不在这里复制一套判定规则。
+// 没有证据的字段写“未提供”，绝不写成“已满足”。
+function confirmationEvidence(detail) {
+  if (!detail || !detail.__py) return { rows: [], reasons: [], note: 'Core 未返回该形态证据' };
+  const inst = detail.__py;
+  const ev = inst.evidence || {};
+  const pid = inst.pattern_id;
+  const rows = [];
+  if (detail.__category === 'trend_state') {
+    rows.push({ label: '结论口径', value: '趋势参考，不构成形态确认' });
+    rows.push({ label: 'MA5 > MA10', value: _boolText(ev.aligned_ma5_ma10, '是', '否') });
+    rows.push({ label: 'MA10 > MA20', value: _boolText(ev.aligned_ma10_ma20, '是', '否') });
+    rows.push({ label: 'MA20 > MA60', value: _boolText(ev.aligned_ma20_ma60, '是', '否') });
+    rows.push({ label: '收盘 > MA5', value: _boolText(ev.close_beyond_ma5, '是', '否') });
+    rows.push({ label: 'MA5 斜率（5日）', value: _num2(ev.ma5_slope_5d) });
+  } else if (NECKLINE_PATTERNS_UI.includes(pid)) {
+    rows.push({ label: '颈线（Core）', value: _num2(inst.neckline_price) });
+    rows.push({ label: '突破判定线', value: _num2(ev.breakout_line) });
+    if (ev.breakout_occurred === true) {
+      rows.push({ label: '突破日', value: ev.breakout_date || '未提供' });
+      rows.push({ label: '突破收盘', value: _num2(ev.breakout_close) });
+      if (ev.bars_since_breakout != null) rows.push({ label: '突破后交易日', value: String(ev.bars_since_breakout) });
+    } else {
+      rows.push({ label: '突破', value: ev.breakout_occurred === false ? '尚未发生（Core: breakout_occurred=false）' : '未提供' });
+    }
+    rows.push({ label: '收盘位置', value: _boolText(ev.close_beyond_breakout_line, '仍在判定线外侧', '已回到判定线内侧') });
+    rows.push({ label: '回到颈线内侧', value: ev.back_inside_neckline === true
+      ? `是（连续 ${ev.days_back_inside != null ? ev.days_back_inside : '—'} 日）`
+      : _boolText(ev.back_inside_neckline, '否', '是') });
+    rows.push({ label: '量能确认', value: _boolText(ev.volume_confirmed, '是（Core 判定已确认）', '否（Core 判定未确认）') });
+  } else if (PLATFORM_PATTERNS_UI.includes(pid)) {
+    rows.push({ label: '平台区间', value: `${ev.platform_start_date || '未提供'} ~ ${ev.platform_end_date || '未提供'}` });
+    rows.push({ label: '平台判定线', value: _num2(ev.breakout_line != null ? ev.breakout_line : inst.neckline_price) });
+    rows.push({ label: '收盘越线', value: _boolText(ev.broke, '是', '否') });
+    rows.push({ label: '量能证据', value: _boolText(ev.volume_confirmed, 'Core 判定：量能已确认', 'Core 判定：量能未确认') });
+    if (typeof ev.range_pct === 'number') rows.push({ label: '平台振幅', value: (ev.range_pct * 100).toFixed(1) + '%' });
+  }
+  return {
+    rows,
+    reasons: (detail.__reasons || []).map(r => r.text),
+    note: detail.__category === 'trend_state' ? '均线排列只描述趋势状态，不是买卖确认。' : '以上均为 Python Core 返回的证据。',
+  };
+}
+
+function classifyReturn(pct) {
+  const v = Number(pct);
+  if (!Number.isFinite(v)) return { key: 'na', label: '—', color: '#8899aa' };
+  if (Math.abs(v) < 0.005) return { key: 'flat', label: '持平', color: '#f39c12' };
+  return v > 0
+    ? { key: 'up', label: '上涨', color: '#e74c3c' }
+    : { key: 'down', label: '下跌', color: '#2ecc71' };
 }
 
 // ============ 黄金测试用例自检 ============
@@ -1401,11 +1504,11 @@ function analyzeMarketEnv(data) {
   let stage, trend, advice, impact;
   if (score >= 75) {
     stage = '强势上升'; trend = 'bull';
-    advice = '大盘强势，个股突破形态成功率高，可积极操作';
+    advice = '大盘偏强，但个股形态仍需自身确认证据';
     impact = 10; // 对推荐度的加成
   } else if (score >= 60) {
     stage = '震荡偏强'; trend = 'bull';
-    advice = '大盘偏强，个股机会较多，注意选股质量';
+    advice = '大盘偏强，个股形态仍需自身确认证据';
     impact = 5;
   } else if (score >= 45) {
     stage = '震荡整理'; trend = 'neutral';
@@ -1488,7 +1591,7 @@ function analyzeMarketEnv(data) {
 }
 
 // ============ 假信号风险评估 ============
-function calcFakeSignalRisk(data, ind, bestType, bestScore, marketEnv, macdDiv, vol) {
+function calcFakeSignalRisk(data, ind, bestType, bestScore, marketEnv, macdDiv, vol, hasConfirmed) {
   const risks = [];
   let riskScore = 0;
   const n = data.length;
@@ -1502,11 +1605,11 @@ function calcFakeSignalRisk(data, ind, bestType, bestScore, marketEnv, macdDiv, 
   const vma20 = ind.vma20 ? ind.vma20[last] : 0;
   const volRatio = vma20 > 0 ? vma5 / vma20 : 1;
   if (bestType === 'bull' && volRatio < 1.0) {
-    risks.push({ label: '缩量突破', detail: `5日均量/20日均量=${volRatio.toFixed(2)}<1，突破时无量能配合。真突破需放量1.5倍以上，缩量突破70%是假的，主力可能在拉高出货。应对：等放量确认再进`, weight: 20 });
+    risks.push({ label: '缩量突破', detail: `5日均量/20日均量=${volRatio.toFixed(2)}<1，突破时无量能配合。真突破通常需要放量，缩量突破的可靠性较低。`, weight: 20 });
     riskScore += 20;
   }
   if (bestType === 'bear' && volRatio < 1.0) {
-    risks.push({ label: '缩量破位', detail: `5日均量/20日均量=${volRatio.toFixed(2)}<1，破位时无量能配合。真破位需放量下跌释放恐慌盘，缩量破位多为主力洗盘（空头陷阱），洗出散户后快速拉回。应对：等3天确认，不急于割肉`, weight: 25 });
+    risks.push({ label: '缩量破位', detail: `5日均量/20日均量=${volRatio.toFixed(2)}<1，破位时无量能配合。缩量破位可能是洗盘，也可能是抛压不足，需继续观察。`, weight: 25 });
     riskScore += 25;
   }
 
@@ -1514,46 +1617,46 @@ function calcFakeSignalRisk(data, ind, bestType, bestScore, marketEnv, macdDiv, 
   if (marketEnv) {
     const envScore = marketEnv.score;
     if (bestType === 'bull' && envScore < 45) {
-      risks.push({ label: '逆大盘买入', detail: `大盘${marketEnv.stage}(${envScore}分)，熊市/弱势环境中个股突破成功率仅25-30%。大盘下跌时90%的股票会跟跌，逆势突破往往是诱多。应对：降低仓位或放弃，等大盘转好`, weight: 20 });
+      risks.push({ label: '逆大盘上行', detail: `大盘${marketEnv.stage}(${envScore}分)，弱势环境中个股突破更容易失败，大盘下跌时多数股票会跟跌，逆势突破的假信号风险更高。`, weight: 20 });
       riskScore += 20;
     }
     if (bestType === 'bear' && envScore >= 60) {
-      risks.push({ label: '逆大盘卖出', detail: `大盘${marketEnv.stage}(${envScore}分)，牛市/偏强环境中个股破位可能是洗盘。大盘上涨时多数股票会跟涨，逆势破位往往是主力打压吸筹。应对：等3天确认，不急于卖出`, weight: 20 });
+      risks.push({ label: '逆大盘下行', detail: `大盘${marketEnv.stage}(${envScore}分)，牛市/偏强环境中个股破位可能是洗盘。大盘上涨时多数股票会跟涨，逆势破位的假信号风险更高。`, weight: 20 });
       riskScore += 20;
     }
   }
 
   // 3. MACD背离
   if (bestType === 'bull' && macdDiv && macdDiv.topDivergence > 30) {
-    risks.push({ label: 'MACD顶背离', detail: `价格创新高但MACD未创新高（背离度${macdDiv.topDivergence}%），说明上涨动能在衰减，主力可能在边拉边出货。顶背离后下跌概率约70%。应对：减仓或等回踩确认`, weight: 15 });
+    risks.push({ label: 'MACD顶背离', detail: `价格创新高但MACD未创新高（背离度${macdDiv.topDivergence}%），说明上涨动能在衰减，主力可能在边拉边出货。顶背离后下跌风险上升，需继续观察。`, weight: 15 });
     riskScore += 15;
   }
   if (bestType === 'bear' && macdDiv && macdDiv.bottomDivergence > 30) {
-    risks.push({ label: 'MACD底背离', detail: `价格创新低但MACD未创新低（背离度${macdDiv.bottomDivergence}%），说明下跌动能在衰竭，卖盘已接近枯竭。底背离后反弹概率约65%。应对：不急于割肉，等反弹确认`, weight: 20 });
+    risks.push({ label: 'MACD底背离', detail: `价格创新低但MACD未创新低（背离度${macdDiv.bottomDivergence}%），说明下跌动能在衰竭，卖盘已接近枯竭。底背离后存在反弹可能，需继续观察。`, weight: 20 });
     riskScore += 20;
   }
 
   // 4. 远离均线
   if (distFromMa60 > 30) {
-    risks.push({ label: '远离MA60', detail: `当前价偏离MA60达${distFromMa60.toFixed(1)}%（>30%为极端）。股价像橡皮筋，偏离均线越远回归拉力越大，短期回调概率超80%。应对：等回踩均线再进，不追高`, weight: 10 });
+    risks.push({ label: '远离MA60', detail: `当前价偏离MA60达${distFromMa60.toFixed(1)}%（>30%为极端）。股价像橡皮筋，偏离均线越远回归拉力越大，短期回归均线的风险上升。`, weight: 10 });
     riskScore += 10;
   }
 
   // 5. 量价背离
   if (vol && vol.relation) {
     if (bestType === 'bull' && vol.relation.includes('价涨量缩')) {
-      risks.push({ label: '价涨量缩', detail: '价格上涨但成交量持续萎缩，说明买盘力量在减弱，上涨缺乏资金支撑。价涨量缩是典型的见顶前兆，后续大概率回调。应对：减仓锁定利润', weight: 10 });
+      risks.push({ label: '价涨量缩', detail: '价格上涨但成交量持续萎缩，说明买盘力量在减弱，上涨缺乏资金支撑。价涨量缩是典型的见顶风险特征。', weight: 10 });
       riskScore += 10;
     }
     if (bestType === 'bear' && vol.relation.includes('价跌量缩')) {
-      risks.push({ label: '价跌量缩', detail: '价格下跌但成交量萎缩，说明卖盘力量在减弱，下跌缺乏恐慌盘。价跌量缩往往是下跌末期，主力可能在悄悄吸筹。应对：不急于割肉，观察是否企稳', weight: 15 });
+      risks.push({ label: '价跌量缩', detail: '价格下跌但成交量萎缩，说明卖盘力量在减弱，下跌缺乏恐慌盘。价跌量缩可能是下跌动能减弱，需继续观察是否企稳。', weight: 15 });
       riskScore += 15;
     }
   }
 
   // 6. 形态匹配度低
   if (bestScore < 50) {
-    risks.push({ label: '形态匹配度低', detail: `最佳形态匹配度仅${bestScore}分（<50分为不标准）。形态不标准意味着颈线/肩部/底部等关键点位不清晰，主力可能没有完成做图，后续走势不确定性大。应对：等形态更清晰再操作`, weight: 10 });
+    risks.push({ label: '形态匹配度低', detail: `最佳形态匹配度仅${bestScore}分（<50分为不标准）。形态不标准意味着颈线/肩部/底部等关键点位不清晰，主力可能没有完成做图，后续走势不确定性大。`, weight: 10 });
     riskScore += 10;
   }
 
@@ -1561,14 +1664,16 @@ function calcFakeSignalRisk(data, ind, bestType, bestScore, marketEnv, macdDiv, 
   let level, color, advice;
   if (riskScore >= 50) {
     level = '高风险'; color = '#e74c3c';
-    advice = '⚠️ 疑似假信号！建议等待3天确认，或放弃此信号';
+    advice = '观察提示：假信号特征较多，形态可靠性偏低';
   } else if (riskScore >= 30) {
     level = '中风险'; color = '#f39c12';
-    advice = '⚡ 有假信号嫌疑，建议轻仓试探，严格止损';
+    advice = '观察提示：存在假信号特征，可靠性一般';
   } else {
     level = '低风险'; color = '#2ecc71';
-    advice = '✅ 信号质量较高，可按计划操作，但仍需止损保护';
+    advice = '观察提示：假信号特征较少';
   }
+  // 无已确认形态时，风险分只描述观察结果，绝不输出“可按计划操作”这类指令。
+  if (!hasConfirmed) advice = '仅观察：当前无已确认形态，风险分不构成操作依据';
 
   return { riskScore, level, color, advice, risks, distFromMa60: distFromMa60.toFixed(1), volRatio: volRatio.toFixed(2) };
 }
@@ -1600,22 +1705,20 @@ function detectRSIKDJ(data, ind) {
   const rsiUpFromOversold = ind.rsi[last-1] < 30 && rsi >= 30;
   const rsiDownFromOverbought = ind.rsi[last-1] > 70 && rsi <= 70;
   
-  // 底部买入信号：RSI从超卖回升 + KDJ金叉
+  // 辅助指标只描述当下状态，不输出买卖指令，也不改变主导形态。
   const bottomSignal = (rsiOversold || rsiUpFromOversold) && (kdjGolden || k < 30);
-  // 顶部卖出信号：RSI超买 + KDJ死叉
   const topSignal = (rsiOverbought || rsiDownFromOverbought) && (kdjDeath || k > 70);
   
-  let signal = '中性';
-  let score = 0;
-  if (bottomSignal) { signal = '底部买入信号'; score = 15; }
-  else if (topSignal) { signal = '顶部卖出信号'; score = -15; }
-  else if (rsi < 40 && k < 40) { signal = '弱势区域，观望'; score = -5; }
-  else if (rsi > 60 && k > 60) { signal = '强势区域，持股'; score = 5; }
+  let signal = '中性（观察）';
+  if (bottomSignal) { signal = '超卖区回升（观察）'; }
+  else if (topSignal) { signal = '超买区转弱（观察）'; }
+  else if (rsi < 40 && k < 40) { signal = '弱势区域（观察）'; }
+  else if (rsi > 60 && k > 60) { signal = '强势区域（观察）'; }
   
   return {
     rsi: rsi.toFixed(1), k: k.toFixed(1), d: d.toFixed(1), j: j.toFixed(1),
     kdjGolden, kdjDeath, rsiOverbought, rsiOversold,
-    bottomSignal, topSignal, signal, score,
+    bottomSignal, topSignal, signal, score: 0,
     detail: `RSI=${rsi.toFixed(1)} K=${k.toFixed(1)} D=${d.toFixed(1)}${kdjGolden?' KDJ金叉':''}${kdjDeath?' KDJ死叉':''}${rsiOverbought?' RSI超买':''}${rsiOversold?' RSI超卖':''}`
   };
 }
@@ -2188,6 +2291,7 @@ async function doAnalyze() {
           backtestInfo = {
             date: doc.as_of,
             btClose, latestClose,
+            latestDate: afterData[afterData.length - 1].date,
             returnPct: ((latestClose - btClose) / btClose * 100).toFixed(2),
             maxPrice, maxPct: ((maxPrice / btClose - 1) * 100).toFixed(2),
             minPrice, minPct: ((minPrice / btClose - 1) * 100).toFixed(2),
@@ -2302,7 +2406,7 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
   const bullConfirmed = !offline && doc.signals.dominant.bull !== null;
   const bearConfirmed = !offline && doc.signals.dominant.bear !== null;
 
-  // 主导形态：Python dominant.overall（已确认优先；无已确认时为最近结构，confirmed=false → “未确认（观望）”）。
+  // 主导形态：Python dominant.overall（已确认优先；无已确认时为最近结构，confirmed=false → “未确认·观察”）。
   const dominant = offline ? null : pickDominant(doc, matches, bearMatches);
   let best, bestDetail, bestScore, bestInterp, bestType, bestConfirmed = false;
   if (dominant) {
@@ -2312,8 +2416,15 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
     bestScore = dominant.m.score;
     bestConfirmed = dominant.confirmed;
   } else {
-    bestType = 'bull'; best = PATTERNS[0]; bestDetail = pyEmptyMatch(); bestScore = 0;
+    bestType = 'bull'; best = { id: '__none__', name: '暂无形态', desc: 'Python Core 当前没有返回任何形态实例。' }; bestDetail = pyEmptyMatch(); bestScore = 0;
   }
+
+  // FIR-51：全页唯一结论（顶部 / 当前阶段 / 确认说明 / 回测共用这一个对象）。
+  const conclusion = conclusionOf(dominant);
+  const opposite = oppositeConfirmedOf(doc, dominant);
+  const hasShape = !!dominant;
+  const confirmEvidence = confirmationEvidence(hasShape ? bestDetail : null);
+  const btReturn = backtestInfo ? classifyReturn(backtestInfo.returnPct) : null;
 
   // 以下为参考分析（基于 core 指标序列与同一份 K 线的展示层解读），不参与、也不改变形态 / 确认结论。
   const macdDiv = detectMACDDivergence(data, ind);
@@ -2327,10 +2438,10 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
   } : null;
   const marketMissing = !marketEnv && !isUS;  // 美股不取大盘，不视为“缺失”，不显示缺大盘警告
 
-  // 当前阶段 / 预判 / 操作（Python 7 阶段口径）
-  const currentStage = bestDetail.stage || '暂无明显形态';
-  const currentOutlook = bestDetail.outlook || '';
-  const currentAction = bestDetail.action || '';
+  // 当前阶段 / 预判 / 操作（Python 7 阶段口径；无形态时保持“暂无形态”，不套用任何模板形态）
+  const currentStage = hasShape ? (bestDetail.stage || '暂无明显形态') : '暂无形态';
+  const currentOutlook = hasShape ? (bestDetail.outlook || '') : 'Python Core 当前没有返回任何形态实例。';
+  const currentAction = hasShape ? (bestDetail.action || '') : '仅观察，不构成任何操作依据。';
 
   // ===== 技术指标（RSI/KDJ、布林、相对强度、ATR、周线、假信号），仅作参考 =====
   const rsiKdj = detectRSIKDJ(data, ind);
@@ -2338,7 +2449,7 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
   const relativeStrength = calcRelativeStrength(data, null);
   const atrStop = calcATRStopLoss(data, ind);
   // 注：周线形态（matchWeeklyPatterns）属于形态识别，已移除；形态结论一律来自 Python Core。
-  const fakeSignalRisk = calcFakeSignalRisk(data, ind, bestType, bestScore, marketEnv, macdDiv, vol);
+  const fakeSignalRisk = calcFakeSignalRisk(data, ind, bestType, bestScore, marketEnv, macdDiv, vol, !!(dominant && dominant.confirmed));
   fakeSignalRisk.marketMissing = marketMissing;
   fakeSignalRisk.isUS = isUS;  // 美股隐藏“大盘环境适配”维度与逆大盘知识项
   relativeStrength.hidden = isUS;  // 美股隐藏相对强度（RS）卡片
@@ -2364,8 +2475,7 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
     relativeStrength.detail = '大盘数据暂不可用，无法计算相对强度（个股20日涨跌可独立显示）';
   }
 
-  // 回测信号判定：只看回测日 Python 是否给出已确认的多 / 空主导形态，不含环境适配 / 胜率加成
-  const btSignal = bullConfirmed ? 'buy' : (bearConfirmed ? 'sell' : 'none');
+  // 回测信号判定：与顶部共用 signals.dominant.overall；不再“只要多头确认就优先买入”。
 
   // ===== 点位解读（形成原因+判断理由） =====
   const interpretations = {
@@ -2419,42 +2529,12 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
   };
   bestInterp = bestType === 'bear' ? (bearInterpretations[best.id] || []) : (interpretations[best.id] || []);
 
-  const area = document.getElementById('resultArea');
-  area.innerHTML = `
-    <div class="stock-info">
-      <span class="name">${name}${name === code ? '<span style="font-size:12px;color:#8899aa;font-weight:400;">（名称获取失败）</span>' : ''}</span>
-      <span class="code">${code}</span>
-      <span class="price ${cls}">${last.close.toFixed(2)}</span>
-      <span class="change ${cls}">${change>=0?'+':''}${change.toFixed(2)} (${change>=0?'+':''}${pct}%)</span>
-      <span style="color:#556677;font-size:13px">${last.date} | 共${n}个交易日</span>
-      <span class="engine-badge ${engineMode === 'core' ? 'core' : 'fallback'}" title="${engineMode === 'core' ? '个股8形态/阶段/信号强度/颈线/目标/止损全部由 Python Canonical Core 统一计算，前端只展示' : '离线CSV：仅显示K线与技术指标，不做任何形态结论'}" onclick="showEngineDetail('${engineMode}')">
-        ${engineMode === 'core' ? 'Python Core·8形态' : '⚠️ 离线CSV·不做形态'}
-      </span>
-      ${engineMode === 'core' && doc?.input?.adjustment ? `<span style="font-size:11px;color:#556677;">数据:前复权(qfq)·${doc.bars.length}根</span>` : ''}
-    </div>
-
-    ${offline ? `
-    <div style="background:rgba(243,156,18,0.08);border:1px solid #f39c12;border-radius:8px;padding:10px 14px;margin-bottom:12px;font-size:13px;color:#f39c12;">
-      ⚠️ 当前为 CSV 离线数据，未经过 Python Canonical Core 分析：仅展示 K 线与技术指标，不提供任何形态结论、阶段或买卖信号。
-    </div>
-    ` : ''}
-
-    ${backtestInfo ? `
-    <!-- 回测验证面板 -->
+  const backtestPanel = backtestInfo ? `
+    <!-- 回测验证面板：与顶部共用 signals.dominant.overall，不再按多头优先改判 -->
     <div style="background:linear-gradient(135deg,#1a1a0f,#2a2a1a);border:2px solid #f39c12;border-radius:10px;padding:14px;margin-bottom:12px;">
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
         <span style="font-size:15px;font-weight:700;color:#f39c12;">📅 回测模式 · ${backtestInfo.date}</span>
-        ${(() => {
-          // 仅以回测日 Python Core 的已确认主导形态判定，不使用环境适配/胜率加成
-          const isBuySignal = btSignal === 'buy';
-          const isSellSignal = btSignal === 'sell';
-          const actualUp = parseFloat(backtestInfo.returnPct) > 0;
-          let verdict = '', verdictColor = '';
-          if (isBuySignal) { verdict = actualUp ? '✓ 回测日确认买入信号，后续上涨' : '✗ 回测日确认买入信号，但后续下跌（需复盘）'; verdictColor = actualUp ? '#2ecc71' : '#e74c3c'; }
-          else if (isSellSignal) { verdict = !actualUp ? '✓ 回测日确认卖出信号，后续下跌' : '✗ 回测日确认卖出信号，但后续上涨（需复盘）'; verdictColor = !actualUp ? '#2ecc71' : '#e74c3c'; }
-          else { verdict = '回测日无已确认形态信号（观望）'; verdictColor = '#f39c12'; }
-          return `<span style="font-size:14px;font-weight:700;color:${verdictColor};">${verdict}</span>`;
-        })()}
+        <span style="font-size:14px;font-weight:700;color:${conclusion.color};">回测日主导形态：${hasShape ? best.name + ' · ' + conclusion.label : '暂无形态'}</span>
       </div>
       <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:10px;text-align:center;">
         <div>
@@ -2466,8 +2546,8 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
           <div style="font-size:18px;font-weight:700;color:#f0f0f0;">${backtestInfo.latestClose.toFixed(2)}</div>
         </div>
         <div>
-          <div style="font-size:11px;color:#8899aa;">至今涨跌</div>
-          <div style="font-size:18px;font-weight:700;color:${parseFloat(backtestInfo.returnPct)>=0?'#e74c3c':'#2ecc71'};">${parseFloat(backtestInfo.returnPct)>=0?'+':''}${backtestInfo.returnPct}%</div>
+          <div style="font-size:11px;color:#8899aa;">后续实际（统计至 ${backtestInfo.latestDate || backtestInfo.date}）</div>
+          <div style="font-size:18px;font-weight:700;color:${btReturn.color};">${btReturn.label} ${parseFloat(backtestInfo.returnPct) > 0 ? '+' : ''}${backtestInfo.returnPct}%</div>
         </div>
         <div>
           <div style="font-size:11px;color:#8899aa;">期间最高</div>
@@ -2478,15 +2558,114 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
           <div style="font-size:18px;font-weight:700;color:#2ecc71;">${backtestInfo.minPct}%</div>
         </div>
       </div>
-      <div style="margin-top:8px;font-size:11px;color:#8899aa;">灰色区域为回测日之后的实际走势，用于验证当时的形态判断是否准确</div>
+      <div style="margin-top:8px;font-size:11px;color:#8899aa;">后续涨跌只做记录，不参与形态结论；持平单独标注，不计入上涨或下跌。灰色区域为回测日之后的实际走势。</div>
       <div style="margin-top:8px;padding:8px 10px;background:rgba(0,0,0,0.2);border-radius:6px;border-left:3px solid ${fakeSignalRisk.color};">
         <span style="font-size:12px;font-weight:600;color:${fakeSignalRisk.color};">当时假信号风险（参考）：${fakeSignalRisk.riskScore}分（${fakeSignalRisk.level}）</span>
         <span style="font-size:11px;color:#8899aa;margin-left:8px;">${fakeSignalRisk.risks.length > 0 ? fakeSignalRisk.risks.map(r => r.label).join('、') : '无明显风险'}</span>
-        ${fakeSignalRisk.riskScore >= 50 ? '<span style="font-size:11px;color:#e74c3c;margin-left:8px;">→ 参考指标当时提示假信号风险</span>' : ''}
       </div>
+    </div>
+    ` : '';
+
+  const area = document.getElementById('resultArea');
+  area.innerHTML = `
+    <div class="stock-info">
+      <span class="name">${name}${name === code ? '<span style="font-size:12px;color:#8899aa;font-weight:400;">（名称获取失败）</span>' : ''}</span>
+      <span class="code">${code}</span>
+      <span class="price ${cls}">${last.close.toFixed(2)}</span>
+      <span class="change ${cls}">${change>=0?'+':''}${change.toFixed(2)} (${change>=0?'+':''}${pct}%)</span>
+      <span style="color:#556677;font-size:13px">${last.date} | 共${n}个交易日</span>
+      <span class="engine-badge ${engineMode === 'core' ? 'core' : 'fallback'}" title="${engineMode === 'core' ? '个股8形态/阶段/信号强度/颈线/目标/失效参考全部由 Python Canonical Core 统一计算，前端只展示' : '离线CSV：仅显示K线与技术指标，不做任何形态结论'}" onclick="showEngineDetail('${engineMode}')">
+        ${engineMode === 'core' ? 'Python Core·8形态' : '⚠️ 离线CSV·不做形态'}
+      </span>
+      ${engineMode === 'core' && doc?.input?.adjustment ? `<span style="font-size:11px;color:#556677;">数据:前复权(qfq)·${doc.bars.length}根</span>` : ''}
+    </div>
+
+    ${offline ? `
+    <div style="background:rgba(243,156,18,0.08);border:1px solid #f39c12;border-radius:8px;padding:10px 14px;margin-bottom:12px;font-size:13px;color:#f39c12;">
+      ⚠️ 当前为 CSV 离线数据，未经过 Python Canonical Core 分析：仅展示 K 线与技术指标，不提供任何形态结论、阶段或买卖信号。
     </div>
     ` : ''}
 
+    <!-- ===== FIR-51 顶部：唯一主导结论 + 确认依据 ===== -->
+    <div style="background:linear-gradient(135deg,#0f1419,#1a2332);border:1px solid #2a3441;border-left:5px solid ${offline?'#556677':conclusion.color};border-radius:10px;padding:16px 18px;margin-bottom:12px;">
+      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;">
+        <div style="min-width:220px;">
+          <div style="font-size:12px;color:#8899aa;margin-bottom:6px;">主导形态 <span style="font-size:10px;color:#556677;">· 全页唯一结论（signals.dominant.overall）</span></div>
+          <div style="font-size:28px;font-weight:800;line-height:1.15;color:${offline?'#556677':conclusion.color};">${offline ? '离线·不做形态' : conclusion.label}</div>
+          <div style="font-size:15px;font-weight:600;color:#f0f0f0;margin-top:6px;">${offline ? 'CSV 离线数据' : (hasShape ? best.name + ' · ' + bestDetail.stage : '暂无形态')}</div>
+          ${hasShape && bestDetail.__lastDate ? `<div style="font-size:11px;color:#556677;margin-top:2px;">结构日期 ${bestDetail.__lastDate.slice(0,10)}</div>` : ''}
+        </div>
+        <div style="flex:1;min-width:280px;">
+          <div style="font-size:12px;color:#8899aa;margin-bottom:6px;">确认依据 <span style="font-size:10px;color:#556677;">· 只读 Python Core 证据，不在此复制判定规则</span></div>
+          ${offline ? '<div style="font-size:12px;color:#556677;">离线数据不提供形态证据。</div>' : (!hasShape ? '<div style="font-size:12px;color:#556677;">当前没有形态实例，不展示确认依据。</div>' : (confirmEvidence.rows.length ? `
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:4px 12px;font-size:11px;color:#aabbcc;line-height:1.5;">
+            ${confirmEvidence.rows.map(r => `<div><span style="color:#556677;">${r.label}：</span><b style="color:#f0f0f0;font-weight:600;">${r.value}</b></div>`).join('')}
+          </div>` : '<div style="font-size:12px;color:#556677;">Core 未返回可展示的证据字段。</div>'))}
+          ${!offline && hasShape && confirmEvidence.reasons.length ? `<div style="font-size:11px;color:#f39c12;line-height:1.6;margin-top:6px;">未确认理由：${confirmEvidence.reasons.join('；')}</div>` : ''}
+          ${!offline && hasShape && !bestConfirmed ? '<div style="font-size:11px;color:#f39c12;margin-top:6px;">该形态尚未确认：以下所有模块只做观察，不构成操作依据。</div>' : ''}
+        </div>
+      </div>
+      ${opposite ? `<div style="margin-top:10px;padding:8px 10px;background:rgba(243,156,18,0.12);border:1px solid rgba(243,156,18,0.5);border-radius:6px;font-size:12px;color:#f39c12;">同时存在反向已确认形态：${opposite.name}。顶部仍按 Core 选出的${conclusion.label}展示，不另设前端优先级。</div>` : ''}
+      <div style="margin-top:10px;padding-top:8px;border-top:1px solid #1a2332;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <span style="font-size:11px;padding:3px 10px;border-radius:10px;background:#0f1419;color:#8899aa;border:1px solid #2a3441;">信号强度 <b style="color:#f0f0f0">${bestScore}/100</b>（结构完整度，非胜率）</span>
+        <span style="font-size:11px;color:#556677;">前端不排序、不按“多头优先”改写结论。</span>
+      </div>
+    </div>
+
+    <!-- ===== 两类价位：形态价位 vs 通用价位（来源分开） ===== -->
+    <div class="m-stack" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px;">
+      <div style="background:#0f1419;border:1px solid #2a3441;border-radius:10px;padding:14px;">
+        <div style="font-size:13px;font-weight:700;color:#f39c12;margin-bottom:8px;">形态价位 <span style="font-size:10px;color:#8899aa;font-weight:400;">· Python Core 本次形态</span></div>
+        ${hasShape && bestDetail.points && bestDetail.points.length ? bestDetail.points.map(p => `<div class="row" style="display:flex;justify-content:space-between;font-size:13px;padding:4px 0;border-bottom:1px solid #1a2332;"><span style="color:#8899aa;">${p.label}</span><b style="color:#f0f0f0;">${p.value}</b></div>`).join('') : '<div style="font-size:12px;color:#556677;">当前没有形态价位（无形态或 Core 未返回）。</div>'}
+        <div style="font-size:10px;color:#556677;margin-top:8px;line-height:1.5;">来源：颈线 / 突破判定线 / 目标 / 失效参考，均由 Python 信号层返回。</div>
+      </div>
+      <div style="background:#0f1419;border:1px solid #2a3441;border-radius:10px;padding:14px;">
+        <div style="font-size:13px;font-weight:700;color:#3498db;margin-bottom:8px;">通用价位 <span style="font-size:10px;color:#8899aa;font-weight:400;">· 均线 / 高低点 / ATR</span></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:2px 12px;font-size:12px;color:#aabbcc;line-height:1.7;">
+          <div>MA5 <b style="float:right;color:#f0f0f0;">${ind.ma5[n-1] != null ? ind.ma5[n-1].toFixed(2) : '—'}</b></div>
+          <div>MA10 <b style="float:right;color:#f0f0f0;">${ind.ma10[n-1] != null ? ind.ma10[n-1].toFixed(2) : '—'}</b></div>
+          <div>MA20 <b style="float:right;color:#f0f0f0;">${ind.ma20[n-1] != null ? ind.ma20[n-1].toFixed(2) : '—'}</b></div>
+          <div>MA60 <b style="float:right;color:#f0f0f0;">${ind.ma60[n-1] != null ? ind.ma60[n-1].toFixed(2) : '—'}</b></div>
+          <div>20日高点 <b style="float:right;color:#e74c3c;">${levels.resistance.find(x => x.label === '20日高点')?.value || '—'}</b></div>
+          <div>20日低点 <b style="float:right;color:#2ecc71;">${levels.support.find(x => x.label === '20日低点')?.value || '—'}</b></div>
+          <div>60日高点 <b style="float:right;color:#e74c3c;">${levels.resistance.find(x => x.label === '60日高点')?.value || '—'}</b></div>
+          <div>60日低点 <b style="float:right;color:#2ecc71;">${levels.support.find(x => x.label === '60日低点')?.value || '—'}</b></div>
+          <div>ATR(14) <b style="float:right;color:#f0f0f0;">${atrStop.atr}</b></div>
+          <div>1.5×ATR 参考 <b style="float:right;color:#f39c12;">${atrStop.stop15x}</b></div>
+        </div>
+        <div style="font-size:10px;color:#556677;margin-top:8px;line-height:1.5;">来源：同一份前复权 K 线的通用计算，仅作波动 / 位置参考，不参与形态确认。</div>
+      </div>
+    </div>
+
+    <div id="viewingHint" style="font-size:12px;color:#f39c12;margin:0 0 8px 2px;">当前查看：—（顶部主导形态不变）</div>
+    <div class="chart-section">
+      <h3>250日全景K线</h3>
+      <div class="chart-tools">
+        <button onclick="zoomToPattern('chartFull')">放大该形态</button>
+        <button onclick="resetZoom('chartFull')">回到全图</button>
+        <span class="hint" id="chartRangeHint">显示全部 250 根</span>
+      </div>
+      <div class="legend">
+        <span><i style="background:#f39c12"></i>MA5</span>
+        <span><i style="background:#3498db"></i>MA10</span>
+        <span><i style="background:#9b59b6"></i>MA20</span>
+        <span><i style="background:#1abc9c"></i>MA60</span>
+        <span><i style="background:#e74c3c"></i>阳线(涨)</span>
+        <span><i style="background:#2ecc71"></i>阴线(跌)</span>
+      </div>
+      <canvas id="chartFull"></canvas>
+    </div>
+    <div class="chart-section">
+      <h3>近60日放大K线</h3>
+      <div class="chart-tip">圆圈为形态关键点，点一下可看准确日期与价格。</div>
+      <canvas id="chart60"></canvas>
+    </div>
+    <div class="chart-section">
+      <h3>形态点位清单 <span id="pointListTitle" style="font-size:12px;color:#f39c12;font-weight:400;"></span></h3>
+      <div class="chart-tip">默认显示主导形态；点上方任一形态卡片可切换，清单与「放大该形态」都跟随所选。标注“技术辅助”的为背离等辅助判断，不代表已确认反转。</div>
+      <div class="point-list" id="pointList"></div>
+      <div class="point-detail" id="pointDetail" style="display:none"></div>
+    </div>
     <!-- ===== 新增：大盘环境 + 当前阶段 + 形态可靠性 ===== -->
     <div class="m-stack" style="display:grid;grid-template-columns:${isUS?'1fr':'1fr 1fr'};gap:12px;margin-bottom:12px;">
       <!-- 大盘环境（仅 A 股；美股个股不依赖上证指数，整卡隐藏，避免"获取中"永久悬挂） -->
@@ -2554,13 +2733,13 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
       <div style="background:linear-gradient(135deg,#0f1419,#1a2332);border:1px solid ${bestConfirmed?(bestType==='bull'?'rgba(231,76,60,0.4)':'rgba(46,204,113,0.4)'):'#2a3441'};border-radius:10px;padding:14px;">
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
           <span style="font-size:13px;font-weight:600;color:#8899aa;">当前阶段 · ${offline?'离线':'Python Core'}</span>
-          <span style="font-size:12px;padding:2px 8px;border-radius:10px;background:${bestConfirmed?(bestType==='bull'?'rgba(231,76,60,0.2)':'rgba(46,204,113,0.2)'):'rgba(136,153,170,0.15)'};color:${bestConfirmed?(bestType==='bull'?'#e74c3c':'#2ecc71'):'#8899aa'};">${offline?'离线·不做形态':(bestConfirmed?(bestType==='bull'?'已确认买入信号':'已确认卖出信号'):'无确认信号·观望')}</span>
+          <span style="font-size:12px;padding:2px 8px;border-radius:10px;background:${offline?'rgba(136,153,170,0.15)':conclusion.color+'22'};color:${offline?'#8899aa':conclusion.color};">${offline?'离线·不做形态':conclusion.label}</span>
         </div>
         ${offline ? '<div style="font-size:13px;color:#8899aa;">CSV 离线数据，仅展示K线与技术指标。</div>' : `
         <div style="font-size:13px;color:#8899aa;margin-bottom:4px;">最近结构：<b style="color:#f0f0f0;">${best.name}</b>${bestDetail.__lastDate?`（${bestDetail.__lastDate.slice(0,10)}）`:''}</div>
         <div style="font-size:14px;font-weight:700;color:${bestConfirmed?(bestType==='bull'?'#e74c3c':'#2ecc71'):'#f39c12'};margin-bottom:6px;line-height:1.4;">${currentStage}</div>
         ${currentOutlook ? `<div style="font-size:12px;color:#aabbcc;line-height:1.5;margin-bottom:6px;">后续预判：${currentOutlook}</div>` : ''}
-        ${currentAction ? `<div style="font-size:12px;color:${bestConfirmed?'#f39c12':'#8899aa'};line-height:1.5;">操作策略：${currentAction}</div>` : ''}
+        ${currentAction ? `<div style="font-size:12px;color:${bestConfirmed?'#f39c12':'#8899aa'};line-height:1.5;">阶段说明：${currentAction}</div>` : ''}
         `}
       </div>
     </div>
@@ -2573,8 +2752,8 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
       ${offline ? '<div style="font-size:12px;color:#8899aa;">离线CSV不做形态识别。</div>' : `
       <div class="m-stack" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
         ${[
-          { latest: bullLatest, id: bullLatestId, color:'#e74c3c', bg:'rgba(231,76,60,0.08)', bd:'rgba(231,76,60,0.3)', icon:'📈 多头（买入）', arr: PATTERNS },
-          { latest: bearLatest, id: bearLatestId, color:'#2ecc71', bg:'rgba(46,204,113,0.08)', bd:'rgba(46,204,113,0.3)', icon:'📉 空头（卖出）', arr: BEAR_PATTERNS },
+          { latest: bullLatest, id: bullLatestId, color:'#e74c3c', bg:'rgba(231,76,60,0.08)', bd:'rgba(231,76,60,0.3)', icon:'📈 多头形态', arr: PATTERNS },
+          { latest: bearLatest, id: bearLatestId, color:'#2ecc71', bg:'rgba(46,204,113,0.08)', bd:'rgba(46,204,113,0.3)', icon:'📉 空头形态', arr: BEAR_PATTERNS },
         ].map(s => {
           const m = s.latest, pname = (s.arr.find(x => x.id === s.id) || {}).name || s.id;
           const failed = m.__stage === 'failed_break';
@@ -2595,9 +2774,11 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
         }).join('')}
       </div>
       <div style="margin-top:10px;padding:10px;background:#0a0e14;border-radius:6px;font-size:12px;color:#aabbcc;line-height:1.6;">
-        ${bullConfirmed ? '<b style="color:#e74c3c;">存在已确认的多头信号</b>（Python 判定：突破/回踩阶段 + 未回到颈线内侧 + 量能确认），可结合下方操作策略与风控点位。'
-          : bearConfirmed ? '<b style="color:#2ecc71;">存在已确认的空头（卖出）信号</b>（Python 判定），应控制风险、止盈止损。'
-          : '<b style="color:#f39c12;">当前无已确认的多/空信号（观望）</b>：最近形态仍在构建、突破前夜、突破失败或量能 / 位置未确认，不构成顺势买卖依据。'}
+        ${bullConfirmed && bearConfirmed
+          ? `<b style="color:#f39c12;">多空均有已确认形态</b>；顶部主导为 <b style="color:${conclusion.color};">${conclusion.label} · ${best.name}</b>，本卡片不另设优先级。`
+          : bullConfirmed ? '<b style="color:#e74c3c;">多头形态已确认</b>（Python Core 判定：突破/回踩阶段 + 未回到颈线内侧 + 量能确认）；是否为主导仍看顶部结论。'
+          : bearConfirmed ? '<b style="color:#2ecc71;">空头形态已确认</b>（Python Core 判定）；是否为主导仍看顶部结论，本卡片不另设优先级。'
+          : '<b style="color:#f39c12;">当前无已确认形态（观察）</b>：最近形态仍在构建、突破前夜、突破失败或量能 / 位置未确认，不构成操作依据。'}
         <div style="margin-top:6px;padding-top:6px;border-top:1px solid #1a2332;font-size:10px;color:#556677;">信号强度（0–100）为算法对该形态结构完整度的打分，<b>不是历史胜率</b>；本页面不展示任何未经回测校准的成功率，大盘环境仅参考、不计入个股结论。</div>
       </div>`}
     </div>
@@ -2652,94 +2833,78 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
       <div style="margin-top:8px;font-size:11px;color:#556677;">评估维度：成交量配合${fakeSignalRisk.isUS ? '' : ' | 大盘环境适配'} | MACD背离 | 远离均线 | 量价配合 | 形态匹配度 | 量比:${fakeSignalRisk.volRatio} | 偏离MA60:${fakeSignalRisk.distFromMa60}%</div>
       <!-- 假信号知识详解（可折叠） -->
       <div style="margin-top:10px;border-top:1px solid #2a3441;padding-top:8px;">
-        <div onclick="document.getElementById('fakeSignalKnowledge').style.display=document.getElementById('fakeSignalKnowledge').style.display==='none'?'block':'none'" style="cursor:pointer;font-size:12px;color:#f39c12;font-weight:600;user-select:none;">📖 假信号识别知识详解（点击展开/收起）</div>
+        <div onclick="document.getElementById('fakeSignalKnowledge').style.display=document.getElementById('fakeSignalKnowledge').style.display==='none'?'block':'none'" style="cursor:pointer;font-size:12px;color:#f39c12;font-weight:600;user-select:none;">📖 规则说明：假信号识别（通用知识，不参与本次结论）</div>
         <div id="fakeSignalKnowledge" style="display:none;margin-top:10px;">
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;font-size:11px;line-height:1.7;">
             <div style="background:rgba(231,76,60,0.06);border-radius:6px;padding:10px;">
-              <div style="color:#e74c3c;font-weight:700;margin-bottom:4px;">🔴 假突破（买入假信号）</div>
-              <div style="color:#aabbcc;"><b>缩量突破</b>：真突破需放量1.5倍+，缩量=主力没真买，70%是拉高出货</div>
+              <div style="color:#e74c3c;font-weight:700;margin-bottom:4px;">🔴 假突破（多头形态失效情形）</div>
+              <div style="color:#aabbcc;"><b>缩量突破</b>：真突破需放量配合，缩量突破需防拉高出货</div>
               <div style="color:#aabbcc;"><b>3天回落</b>：真突破会站稳颈线，3天内跌回=诱多完成</div>
-              ${fakeSignalRisk.isUS ? '' : '<div style="color:#aabbcc;"><b>逆大盘</b>：熊市突破成功率仅25%，90%股票跟跌</div>'}
-              <div style="color:#aabbcc;"><b>顶背离</b>：价创新高MACD不创新高=动能衰减，70%后续下跌</div>
+              ${fakeSignalRisk.isUS ? '' : '<div style="color:#aabbcc;"><b>逆大盘</b>：弱势环境中的突破更容易失败，多数股票会跟跌</div>'}
+              <div style="color:#aabbcc;"><b>顶背离</b>：价创新高但 MACD 不创新高，说明动能衰减</div>
             </div>
             <div style="background:rgba(46,204,113,0.06);border-radius:6px;padding:10px;">
-              <div style="color:#2ecc71;font-weight:700;margin-bottom:4px;">🟢 假破位（卖出假信号）</div>
+              <div style="color:#2ecc71;font-weight:700;margin-bottom:4px;">🟢 假破位（空头形态失效情形）</div>
               <div style="color:#aabbcc;"><b>缩量破位</b>：真破位需放量恐慌，缩量=没人卖，多为洗盘</div>
               <div style="color:#aabbcc;"><b>快速拉回</b>：1-3天站回支撑=空头陷阱，主力吸筹完成</div>
-              <div style="color:#aabbcc;"><b>底背离</b>：价创新低MACD不创新低=卖盘枯竭，65%后续反弹</div>
+              <div style="color:#aabbcc;"><b>底背离</b>：价创新低但 MACD 不创新低，说明卖盘可能衰竭</div>
               <div style="color:#aabbcc;"><b>关键位破位</b>：MA120/250附近破位往往是最后一跌</div>
             </div>
           </div>
           <div style="margin-top:8px;background:rgba(243,156,18,0.06);border-radius:6px;padding:10px;font-size:11px;line-height:1.7;">
             <div style="color:#f39c12;font-weight:700;margin-bottom:4px;">💡 4大辨别方法 + 实战纪律</div>
-            <div style="color:#aabbcc;"><b>1. 等3天确认</b>：突破/破位后等3个交易日，真信号站稳，假信号回归。可过滤70%假信号</div>
+            <div style="color:#aabbcc;"><b>1. 等3天确认</b>：突破/破位后等3个交易日，观察信号能否站稳</div>
             <div style="color:#aabbcc;"><b>2. 量价验证</b>：真突破=放量+缩量回踩不破；真破位=放量+反弹不过颈线</div>
-            <div style="color:#aabbcc;"><b>3. 多周期共振</b>：日线+周线同方向胜率+20%；日线信号周线反向=大概率假信号</div>
+            <div style="color:#aabbcc;"><b>3. 多周期共振</b>：日线+周线同方向时一致性更高；方向相反时需警惕假信号</div>
             <div style="color:#aabbcc;"><b>4. 大盘适配</b>：只在适配环境操作：牛市做突破，熊市做破位，逆环境信号打5折</div>
-            <div style="color:#aabbcc;margin-top:4px;"><b>止损纪律</b>：买入跌破颈线3%止损；卖出站回颈线3%回补。止损是识别假信号的最后防线</div>
+            <div style="color:#aabbcc;margin-top:4px;"><b>失效确认</b>：突破后跌破颈线、或破位后站回颈线，均属于本形态失效的观察情形；是否失效以 Core 的阶段与确认状态为准。</div>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- 当前主导信号（Python Core 客观结论；已去除综合推荐度/无来源胜率） -->
-    <div style="background:linear-gradient(135deg,#1a2332,#0f1419);border-radius:10px;padding:16px 20px;margin-bottom:16px;border:1px solid #2a3441;border-left:4px solid ${offline?'#556677':(bestConfirmed?(bestType==='bull'?'#e74c3c':'#2ecc71'):'#f39c12')};display:flex;align-items:center;gap:24px;flex-wrap:wrap;">
-      <div style="text-align:center;min-width:120px;">
-        <div style="font-size:12px;color:#8899aa;margin-bottom:6px">当前主导信号</div>
-        <div style="font-size:30px;font-weight:800;line-height:1.1;color:${offline?'#556677':(bestConfirmed?(bestType==='bull'?'#e74c3c':'#2ecc71'):'#f39c12')};">
-          ${offline?'离线':(bestConfirmed?(bestType==='bull'?'✓ 买入':'⚠ 卖出'):'⏸ 观望')}
-        </div>
-        <div style="font-size:10px;color:#556677;margin-top:4px">${offline?'不做形态':(bestConfirmed?'已确认信号':'无确认信号')}</div>
-      </div>
-      <div style="flex:1;min-width:220px;">
-        ${offline ? '<div style="font-size:14px;color:#8899aa;">CSV离线数据，仅展示K线与技术指标，不提供形态结论。</div>' : `
-        <div style="font-size:17px;font-weight:700;color:${bestConfirmed?(bestType==='bull'?'#e74c3c':'#2ecc71'):'#f0f0f0'};margin-bottom:4px">${best.name} · ${bestDetail.stage}</div>
-        <div style="font-size:13px;color:#aabbcc;line-height:1.6;margin-bottom:10px">${bestDetail.action || '观望为主'}</div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <span style="font-size:11px;padding:3px 10px;border-radius:10px;background:#0f1419;color:#8899aa;border:1px solid #2a3441;">信号强度 <b style="color:#f0f0f0">${bestScore}/100</b>（非胜率）</span>
-          ${bestDetail.__lastDate ? `<span style="font-size:11px;padding:3px 10px;border-radius:10px;background:#0f1419;color:#8899aa;border:1px solid #2a3441;">结构日期 ${bestDetail.__lastDate.slice(0,10)}</span>` : ''}
-          ${(bestDetail.points||[]).map(p => `<span style="font-size:11px;padding:3px 10px;border-radius:10px;background:#0f1419;color:#8899aa;border:1px solid #2a3441;">${p.label} <b style="color:#f0f0f0">${p.value}</b></span>`).join('')}
-        </div>`}
-      </div>
-    </div>
-    <!-- 增强信号：MACD背离 + 量价背离 + 颈线确认 -->
+    <!-- 技术辅助：只描述观察结果，不改变顶部主导结论 -->
+    <div style="font-size:14px;font-weight:600;color:#f0f0f0;margin:0 0 8px 2px;">技术辅助 <span style="font-size:11px;color:#8899aa;font-weight:400;">· 只描述观察结果，不改变主导形态</span></div>
     <div class="m-stack" style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-bottom:16px;">
       <div style="background:#0f1419;border-radius:8px;padding:12px;border:1px solid #2a3441;">
-        <div style="font-size:13px;font-weight:600;color:#f0f0f0;margin-bottom:8px;">MACD背离</div>
+        <div style="font-size:13px;font-weight:600;color:#f0f0f0;margin-bottom:8px;">MACD 背离（技术辅助）</div>
         ${macdDiv.topDivergence > 0 ? `
           <div style="margin-bottom:6px;">
             <span style="color:#2ecc71;font-size:12px;">顶背离</span>
-            <span style="float:right;color:#2ecc71;font-weight:700;">${macdDiv.topDivergence}%</span>
+            <span style="float:right;color:#2ecc71;font-weight:700;">强度 ${macdDiv.topDivergence}</span>
           </div>
           <div style="height:4px;background:#1a2332;border-radius:2px;"><div style="height:100%;width:${macdDiv.topDivergence}%;background:#2ecc71;border-radius:2px;"></div></div>
         ` : ''}
         ${macdDiv.bottomDivergence > 0 ? `
           <div style="margin-bottom:6px;">
             <span style="color:#e74c3c;font-size:12px;">底背离</span>
-            <span style="float:right;color:#e74c3c;font-weight:700;">${macdDiv.bottomDivergence}%</span>
+            <span style="float:right;color:#e74c3c;font-weight:700;">强度 ${macdDiv.bottomDivergence}</span>
           </div>
           <div style="height:4px;background:#1a2332;border-radius:2px;"><div style="height:100%;width:${macdDiv.bottomDivergence}%;background:#e74c3c;border-radius:2px;"></div></div>
         ` : ''}
         ${macdDiv.topDivergence === 0 && macdDiv.bottomDivergence === 0 ? '<div style="font-size:12px;color:#556677;">未检测到明显背离</div>' : ''}
+        ${(macdDiv.topPoints || []).length ? `<div style="font-size:10px;color:#8899aa;margin-top:6px;line-height:1.5;">顶背离点：${macdDiv.topPoints.map(pt => `${(data[pt.idx] && data[pt.idx].date || '').slice(0,10)} 价${Number(pt.price).toFixed(2)} DIF${Number(pt.dif).toFixed(2)} MACD${Number(pt.macd).toFixed(2)}`).join('；')}</div>` : ''}
+        ${(macdDiv.bottomPoints || []).length ? `<div style="font-size:10px;color:#8899aa;margin-top:4px;line-height:1.5;">底背离点：${macdDiv.bottomPoints.map(pt => `${(data[pt.idx] && data[pt.idx].date || '').slice(0,10)} 价${Number(pt.price).toFixed(2)} DIF${Number(pt.dif).toFixed(2)} MACD${Number(pt.macd).toFixed(2)}`).join('；')}</div>` : ''}
         ${macdDiv.detail ? `<div style="font-size:11px;color:#8899aa;margin-top:8px;line-height:1.5;">${macdDiv.detail}</div>` : ''}
       </div>
       <div style="background:#0f1419;border-radius:8px;padding:12px;border:1px solid #2a3441;">
-        <div style="font-size:13px;font-weight:600;color:#f0f0f0;margin-bottom:8px;">量价背离</div>
-        ${volDiv.topVolumeDivergence > 0 ? `<div style="font-size:12px;color:#2ecc71;margin-bottom:4px;">顶部量价背离 <b style="float:right;">${volDiv.topVolumeDivergence}%</b></div>` : ''}
-        ${volDiv.bottomVolumeDivergence > 0 ? `<div style="font-size:12px;color:#e74c3c;margin-bottom:4px;">底部量价背离 <b style="float:right;">${volDiv.bottomVolumeDivergence}%</b></div>` : ''}
-        ${volDiv.volumeStagnation > 0 ? `<div style="font-size:12px;color:#f39c12;margin-bottom:4px;">放量滞涨 <b style="float:right;">${volDiv.volumeStagnation}%</b></div>` : ''}
-        ${volDiv.shrinkStop > 0 ? `<div style="font-size:12px;color:#f39c12;margin-bottom:4px;">缩量止跌 <b style="float:right;">${volDiv.shrinkStop}%</b></div>` : ''}
+        <div style="font-size:13px;font-weight:600;color:#f0f0f0;margin-bottom:8px;">量价背离（技术辅助）</div>
+        ${volDiv.topVolumeDivergence > 0 ? `<div style="font-size:12px;color:#2ecc71;margin-bottom:4px;">顶部量价背离 <b style="float:right;">强度 ${volDiv.topVolumeDivergence}</b></div>` : ''}
+        ${volDiv.bottomVolumeDivergence > 0 ? `<div style="font-size:12px;color:#e74c3c;margin-bottom:4px;">底部量价背离 <b style="float:right;">强度 ${volDiv.bottomVolumeDivergence}</b></div>` : ''}
+        ${volDiv.volumeStagnation > 0 ? `<div style="font-size:12px;color:#f39c12;margin-bottom:4px;">放量滞涨 <b style="float:right;">强度 ${volDiv.volumeStagnation}</b></div>` : ''}
+        ${volDiv.shrinkStop > 0 ? `<div style="font-size:12px;color:#f39c12;margin-bottom:4px;">缩量止跌 <b style="float:right;">强度 ${volDiv.shrinkStop}</b></div>` : ''}
         ${volDiv.topVolumeDivergence === 0 && volDiv.bottomVolumeDivergence === 0 && volDiv.volumeStagnation === 0 && volDiv.shrinkStop === 0 ? '<div style="font-size:12px;color:#556677;">量价关系正常</div>' : ''}
+        <div style="font-size:10px;color:#8899aa;margin-top:6px;">观察日 ${last.date.slice(0,10)} · 5日均量/20日均量 ${(vol.v20 ? vol.v5 / vol.v20 : 0).toFixed(2)}</div>
         ${volDiv.detail ? `<div style="font-size:11px;color:#8899aa;margin-top:8px;line-height:1.5;">${volDiv.detail}</div>` : ''}
       </div>
       <div style="background:#0f1419;border-radius:8px;padding:12px;border:1px solid #2a3441;">
-        <div style="font-size:13px;font-weight:600;color:#f0f0f0;margin-bottom:8px;">确认判定（Python Core）</div>
+        <div style="font-size:13px;font-weight:600;color:#f0f0f0;margin-bottom:8px;">确认判定（Python Core · 与顶部同源）</div>
         ${pyConfirm ? `
           <div style="margin-bottom:6px;">
             <span style="color:${pyConfirm.confirmed?'#e74c3c':'#f39c12'};font-size:12px;font-weight:700;">${pyConfirm.confirmed?'已确认':'未确认'}</span>
           </div>
           <div style="font-size:11px;color:#8899aa;line-height:1.6;">
-            ${pyConfirm.confirmed ? '突破/回踩阶段、未回到颈线内侧、量能确认，条件全部满足。'
+            ${pyConfirm.confirmed ? (confirmEvidence.rows.length ? 'Core 返回的确认证据：' + confirmEvidence.rows.map(r => r.label + '=' + r.value).join('；') + '。' : 'Core 标记已确认，但未返回逐项证据字段。')
               : pyConfirm.reasons.map(r => '· ' + r.text).join('<br>')}
           </div>
           ${pyConfirm.evidence.days_back_inside != null || pyConfirm.evidence.volume_confirmed != null ? `
@@ -2752,7 +2917,7 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
     <div class="m-stack" style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-bottom:12px;">
       <!-- RSI + KDJ -->
       <div style="background:#0f1419;border-radius:8px;padding:12px;border:1px solid #2a3441;">
-        <div style="font-size:13px;font-weight:600;color:#f0f0f0;margin-bottom:8px;">RSI + KDJ 超买超卖</div>
+        <div style="font-size:13px;font-weight:600;color:#f0f0f0;margin-bottom:8px;">RSI + KDJ（技术辅助）</div>
         <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
           <span style="font-size:12px;color:#8899aa;">RSI(14)</span>
           <span style="font-size:14px;font-weight:700;color:${parseFloat(rsiKdj.rsi)>70?'#2ecc71':parseFloat(rsiKdj.rsi)<30?'#e74c3c':'#f0f0f0'}">${rsiKdj.rsi}</span>
@@ -2767,7 +2932,7 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
 
       <!-- 布林带 -->
       <div style="background:#0f1419;border-radius:8px;padding:12px;border:1px solid #2a3441;">
-        <div style="font-size:13px;font-weight:600;color:#f0f0f0;margin-bottom:8px;">布林带（BOLL）</div>
+        <div style="font-size:13px;font-weight:600;color:#f0f0f0;margin-bottom:8px;">布林带（BOLL · 技术辅助）</div>
         <div style="display:flex;justify-content:space-between;margin-bottom:4px;">
           <span style="font-size:11px;color:#8899aa;">上轨</span>
           <span style="font-size:12px;color:#2ecc71;">${bollinger.up}</span>
@@ -2808,9 +2973,9 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
     </div>
 
     <div class="m-stack" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:16px;">
-      <!-- ATR动态止损 -->
+      <!-- ATR 波动参考（通用价位） -->
       <div style="background:#0f1419;border-radius:8px;padding:12px;border:1px solid #2a3441;">
-        <div style="font-size:13px;font-weight:600;color:#f0f0f0;margin-bottom:8px;">ATR 动态止损位</div>
+        <div style="font-size:13px;font-weight:600;color:#f0f0f0;margin-bottom:8px;">ATR 波动参考 <span style="font-size:10px;color:#8899aa;font-weight:400;">（通用价位，非形态失效线）</span></div>
         <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
           <span style="font-size:12px;color:#8899aa;">ATR(14)</span>
           <span style="font-size:12px;color:#f0f0f0;">${atrStop.atr}（${atrStop.atrPct}%）</span>
@@ -2820,15 +2985,15 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
           <span style="font-size:12px;color:#f39c12;">${atrStop.volLevel}</span>
         </div>
         <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
-          <span style="font-size:12px;color:#8899aa;">保守止损(2x)</span>
+          <span style="font-size:12px;color:#8899aa;">2×ATR 参考</span>
           <span style="font-size:12px;color:#2ecc71;">${atrStop.stop2x}</span>
         </div>
         <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
-          <span style="font-size:12px;color:#8899aa;">建议止损(1.5x)</span>
+          <span style="font-size:12px;color:#8899aa;">1.5×ATR 参考</span>
           <span style="font-size:14px;font-weight:700;color:#e74c3c;">${atrStop.stop15x}</span>
         </div>
         <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
-          <span style="font-size:12px;color:#8899aa;">激进止损(1x)</span>
+          <span style="font-size:12px;color:#8899aa;">1×ATR 参考</span>
           <span style="font-size:12px;color:#f39c12;">${atrStop.stop1x}</span>
         </div>
       </div>
@@ -2857,34 +3022,6 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
       </div>
     </div>
 
-    <div class="chart-section">
-      <h3>250日全景K线</h3>
-      <div class="chart-tools">
-        <button onclick="zoomToPattern('chartFull')">放大该形态</button>
-        <button onclick="resetZoom('chartFull')">回到全图</button>
-        <span class="hint" id="chartRangeHint">显示全部 250 根</span>
-      </div>
-      <div class="legend">
-        <span><i style="background:#f39c12"></i>MA5</span>
-        <span><i style="background:#3498db"></i>MA10</span>
-        <span><i style="background:#9b59b6"></i>MA20</span>
-        <span><i style="background:#1abc9c"></i>MA60</span>
-        <span><i style="background:#e74c3c"></i>阳线(涨)</span>
-        <span><i style="background:#2ecc71"></i>阴线(跌)</span>
-      </div>
-      <canvas id="chartFull"></canvas>
-    </div>
-    <div class="chart-section">
-      <h3>近60日放大K线</h3>
-      <div class="chart-tip">圆圈为形态关键点，点一下可看准确日期与价格。</div>
-      <canvas id="chart60"></canvas>
-    </div>
-    <div class="chart-section">
-      <h3>形态点位清单 <span id="pointListTitle" style="font-size:12px;color:#f39c12;font-weight:400;"></span></h3>
-      <div class="chart-tip">默认显示主导形态；点上方任一形态卡片可切换，清单与「放大该形态」都跟随所选。标注“技术辅助”的为背离等辅助判断，不代表已确认反转。</div>
-      <div class="point-list" id="pointList"></div>
-      <div class="point-detail" id="pointDetail" style="display:none"></div>
-    </div>
     <div class="analysis-grid m-stack" style="grid-template-columns: 1fr 1fr 1fr;">
        <div class="analysis-card">
          <h3 style="color:#e74c3c">上升形态（Python Core · 最近实例）</h3>
@@ -2931,7 +3068,7 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
 
     <!-- 详细形态点位分析 -->
     <div class="analysis-card" style="margin-top:16px;">
-      <h3 style="color:${bestConfirmed?(bestType==='bear'?'#2ecc71':'#e74c3c'):'#f39c12'}">当前形态详细分析 — ${best.name} ${offline?'（离线·不做形态）':(bestConfirmed?(bestType==='bear'?'（下降/已确认卖出信号）':'（上升/已确认买入信号）'):'（最近结构·未确认/观望）')}</h3>
+      <h3 style="color:${bestConfirmed?(bestType==='bear'?'#2ecc71':'#e74c3c'):'#f39c12'}">当前形态详细分析 — ${best.name} ${offline?'（离线·不做形态）':(hasShape?(bestConfirmed?(bestType==='bear'?'（空头·已确认）':'（多头·已确认）'):'（未确认·观察）'):'（暂无形态）')}</h3>
       <div class="m-stack" style="display:grid;grid-template-columns:1fr 1fr;gap:20px;">
         <div>
           <div style="margin-bottom:12px;">
@@ -2958,9 +3095,12 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
       </div>
     </div>
 
-    <!-- 点位解读 -->
-    <div class="analysis-card" style="margin-top:16px;">
-      <h3>点位解读 — 为什么这些位置是关键？</h3>
+    ${backtestPanel}
+
+    <!-- 点位解读（通用知识，折叠，与本次点位证据分开） -->
+    <details class="analysis-card" style="margin-top:16px;cursor:pointer;">
+      <summary style="font-size:14px;font-weight:600;color:#8899aa;padding:4px 0;">规则说明：点位解读（通用知识，不参与本次结论）</summary>
+      <div style="margin-top:8px;">
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr));gap:16px;margin-top:12px;">
         ${bestInterp.map(item => `
           <div style="background:#0f1419;border-radius:8px;padding:14px;border-left:3px solid ${bestType==='bear'?'#2ecc71':'#e74c3c'};">
@@ -2977,12 +3117,14 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
           </div>
         `).join('')}
       </div>
-    </div>
+      </div>
+    </details>
 
-    <!-- 形态知识卡片 -->
+    <!-- 形态知识卡片（通用知识，折叠） -->
     ${PATTERN_KNOWLEDGE[best.id] ? `
-    <div class="analysis-card" style="margin-top:16px;background:linear-gradient(135deg,#1a2332,#0f1419);">
-      <h3 style="color:${bestType==='bear'?'#2ecc71':'#e74c3c'}">形态知识卡片 — ${PATTERN_KNOWLEDGE[best.id].title}</h3>
+    <details class="analysis-card" style="margin-top:16px;background:linear-gradient(135deg,#1a2332,#0f1419);cursor:pointer;">
+      <summary style="font-size:14px;font-weight:600;color:#8899aa;padding:4px 0;">规则说明：${PATTERN_KNOWLEDGE[best.id].title} 形态知识卡（通用知识，不参与本次结论）</summary>
+      <div style="margin-top:8px;">
       <div class="m-stack" style="display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-top:12px;">
         <div>
           <div style="margin-bottom:12px;">
@@ -3016,12 +3158,14 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
           </div>
         </div>
       </div>
-    </div>
+      </div>
+    </details>
     ` : ''}
 
     <div class="analysis-grid" style="margin-top:16px;">
       <div class="analysis-card">
-        <h3>关键点位（支撑/压力）</h3>
+        <h3>通用价位（均线 / 20·60日高低点）</h3>
+        <div style="font-size:10px;color:#556677;margin-bottom:8px;">通用计算，非形态判定线；形态价位见页面上方。</div>
         <div class="level-list">
           <div style="color:#2ecc71;font-weight:600;margin-bottom:4px">支撑位</div>
           ${levels.support.map(s => `<div class="row"><span>${s.label}</span><span>${s.value}</span></div>`).join('')}
@@ -3333,6 +3477,8 @@ function updateSelectionUi() {
   });
   const title = document.getElementById('pointListTitle');
   if (title) title.textContent = '· ' + selectionLabel();
+  const hint = document.getElementById('viewingHint');
+  if (hint) hint.textContent = '当前查看：' + selectionLabel() + '（顶部主导形态不变）';
 }
 
 // 点形态卡片（含主导形态）→ 清单与放大范围切到该形态

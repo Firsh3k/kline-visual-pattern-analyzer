@@ -14,8 +14,17 @@ const PAGE = process.env.V4_PAGE || path.join(ROOT, 'v6', 'app-builder', 'client
 function recordingCanvas() {
   const calls = [];
   let dash = [];
+  // measureText 必须返回真实宽度：之前落到通用 proxy 上返回的是 push 的长度，
+  // 取 .width 得到 undefined，标签宽度变 NaN，重叠断言会假通过。
+  const textWidth = text => [...String(text)].reduce(
+    (w, ch) => w + (/[\u3400-\u9fff]/.test(ch) ? 10 : 5.6), 0);
   const ctx = new Proxy({
     setLineDash(d) { dash = d.slice(); calls.push({ op: 'setLineDash', args: [d.slice()] }); },
+    measureText(text) {
+      const width = textWidth(text);
+      calls.push({ op: 'measureText', args: [text], width });
+      return { width };
+    },
   }, {
     get(t, k) {
       if (k in t) return t[k];

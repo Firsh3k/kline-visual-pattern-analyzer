@@ -81,19 +81,20 @@ function xAxisFor(startIdx, n) {
     assert.ok(!/持股待涨|可加仓/.test(matches.w_bottom.action), '未确认时不得给顺势买入操作文案：' + matches.w_bottom.action);
   });
 
-  await test('真实 002436 快照（同一情形，未改造）渲染：无“已确认买入信号 / ✓ 买入”', () => {
+  await test('真实 002436 快照（同一情形，未改造）渲染：顶部为“未确认·观察”，不出现买卖大字', () => {
     const { html } = render(DOCS.base_002436);
+    assert.ok(html.includes('未确认·观察'), '顶部应显示未确认·观察');
     assert.ok(!html.includes('已确认买入信号'), '出现了“已确认买入信号”');
-    assert.ok(!html.includes('✓ 买入'), '出现了“✓ 买入”');
-    assert.ok(html.includes('⏸ 观望'), '应显示观望');
+    assert.ok(!html.includes('✓ 买入') && !html.includes('⚠ 卖出'), '出现了买卖大字');
     assert.ok(html.includes('回到颈线内侧'), '应展示 Python 给出的未确认原因');
   });
 
-  await test('Python 判定已确认时页面才显示“已确认买入信号”', () => {
+  await test('Python 判定已确认时页面才显示“已确认多头形态”', () => {
     const doc = DOCS.w_post_break_confirmed;
     assert.strictEqual(doc.signals.dominant.overall.confirmed, true);
     const { html } = render(doc);
-    assert.ok(html.includes('已确认买入信号') && html.includes('✓ 买入'));
+    assert.ok(html.includes('已确认多头形态'), '顶部应显示已确认多头形态');
+    assert.ok(!html.includes('✓ 买入') && !html.includes('⚠ 卖出'), '不得出现买卖大字');
   });
 
   await test('个股页正式指标取 core.indicators（不调用前端 calcIndicators）', () => {

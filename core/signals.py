@@ -27,7 +27,8 @@ signals 放在 doc["signals"]，不进入 core（core.result_sha256 只覆盖检
      （扫描 / 自选股列表的“买入信号 / 卖出信号”列只看这两个字段）。
 4. 线段（lines）：以 doc.bars 的 index 为横坐标，前端原样绘制，不再自行推断。
    - W 底 / M 顶：颈线点 → 最后一根，水平（neckline_price）。
-   - 头肩底 / 头肩顶：左颈线点 → 最后一根（neckline_price），倾斜，必经右颈线点。
+   - 头肩底 / 头肩顶：左颈线点 → 右颈线点；若已突破，延伸到突破日。
+     终点价格按左右颈线点斜率计算，不再外推到最新 bar。
    - 平台：平台起点 → 最后一根，水平（平台上沿 / 下沿）。
    - 均线：无线段（均线本身由 core.indicators.series 绘制）。
 """
@@ -123,10 +124,24 @@ def _lines(pid: str, inst: Mapping[str, Any], bars: Sequence[Sequence[Any]]) -> 
         p = _kp(inst, "颈线点")
         return [_segment("neckline", "颈线", p["index"], nl, last, nl)]
     if pid in ("hs_bottom", "hs_top"):
-        # 检测器以左右颈线点线性插值，故右颈线点必在该线段上（测试逐一断言）
+        # 颈线是左右颈线点之间的直线。已突破时延伸到突破日，方便看突破点；
+        # 但绝不外推到最新 bar，否则陡斜颈线会跌出图表范围。
         ln = _kp(inst, "左颈线点")
-        _kp(inst, "右颈线点")
-        return [_segment("neckline", "颈线", ln["index"], ln["price"], last, nl)]
+        rn = _kp(inst, "右颈线点")
+        end = int(rn["index"])
+        breakout_date = (inst.get("evidence") or {}).get("breakout_date")
+        if breakout_date:
+            ci = next((i for i, b in enumerate(bars) if b[0] == breakout_date), None)
+            if ci is not None:
+                end = max(end, ci)
+        if end <= int(ln["index"]):
+            raise SignalSchemaError(f"{pid} 颈线终点 {end} 不在左颈线点之后")
+        if end == int(rn["index"]):
+            end_price = float(rn["price"])
+        else:
+            slope = (float(rn["price"]) - float(ln["price"])) / (int(rn["index"]) - int(ln["index"]))
+            end_price = float(ln["price"]) + slope * (end - int(ln["index"]))
+        return [_segment("neckline", "颈线", ln["index"], ln["price"], end, end_price)]
     if pid in PLATFORM_PATTERNS:
         start = (inst.get("evidence") or {}).get("platform_start_date")
         idx = next((i for i, b in enumerate(bars) if b[0] == start), None)

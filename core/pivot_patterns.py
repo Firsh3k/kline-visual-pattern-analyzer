@@ -272,8 +272,10 @@ class PivotPatternDetectorBase(PatternDetector):
         last = len(klines) - 1
         ci = state["cross_idx"]
         back = state["days_back_inside"]
+        # 突破判定线必须是突破发生当天的线；未突破时才用最新 bar 的线。
+        line_idx = ci if ci is not None else last
         return {
-            "breakout_line": round(neckline_fn(last) * breakout_mult, 4),
+            "breakout_line": round(neckline_fn(line_idx) * breakout_mult, 4),
             "close_beyond_breakout_line": close_beyond_line,
             "breakout_occurred": ci is not None,
             "breakout_date": klines[ci].date if ci is not None else None,
@@ -517,12 +519,15 @@ class HSBottomDetector(PivotPatternDetectorBase):
     5. 颈线：左肩→头部之间最高的 swing high（左颈线点）与
        头部→右肩之间最高的 swing high（右颈线点）连线，支持倾斜
        斜率 = (右颈线价 - 左颈线价) / (右颈线索引 - 左颈线索引)
-       当前颈线值 = 左颈线价 + 斜率 * (当前索引 - 左颈线索引)
-    6. 突破确认：当前收盘 > 当前颈线值 * 1.01（FIR-39：原为 0.98）
+    6. 突破确认：突破日收盘 > 突破日颈线值 * 1.01（FIR-39：原为 0.98）
     7. 右肩低点必须在颈线下方（FIR-39：右肩已在颈线外侧的结构不报告）
 
-    目标价 = 当前颈线值 + (当前颈线值 - 头部价)
+    目标价 = 右颈线值 + (右颈线值 - 头部价)
     止损   = 头部价 * 0.98
+
+    FIR-51：对外展示/目标使用右颈线点的固定值，不再用“外推到最新 bar”
+    的颈线值；突破证据使用突破日当天的颈线值。否则陡降颈线会把目标价
+    算到头部下方，并把线段画到图表范围之外。
     """
 
     @property
@@ -592,20 +597,27 @@ class HSBottomDetector(PivotPatternDetectorBase):
 
             bstate = self._breakout_state(klines, rs.index, nl_fn, bullish=True, breakout_mult=1.01)
             stage = bstate["stage"]
+            cross_idx = bstate["cross_idx"]
             nl_now = nl_fn(len(klines) - 1)
+            nl_right = nl_fn(rn.index)
+            # FIR-51：目标/展示固定用右颈线点；突破证据用突破日颈线。
+            nl_ref = nl_fn(cross_idx) if cross_idx is not None else nl_right
 
             # --- FIR-24 guardrail 1b：倾斜颈线外推合理性 ---
-            # 外推颈线必须为正；倾斜颈线（slope != 0）外推值不能远离结构
-            # （不能比头部高过 MAX_NECKLINE_EXTRAPOLATION_RATIO 倍）。
-            # 水平颈线（slope == 0）外推=常数，不受此限制。
-            if nl_now <= 0:
+            # 颈线外推必须为正；头肩底的左右颈线点都必须在头部上方，
+            # 突破日的颈线值也不能跌到头部下方，否则形态几何已失效。
+            # 向上 runaway 的斜率仍按旧规则用外推值过滤（FIR-24 既有假阳性）。
+            if nl_now <= 0 or nl_right <= head.price:
                 continue
-            if slope != 0.0 and nl_now > head.price * MAX_NECKLINE_EXTRAPOLATION_RATIO:
+            if cross_idx is not None and nl_ref <= head.price:
+                continue
+            if slope != 0.0 and max(nl_now, nl_ref) > head.price * MAX_NECKLINE_EXTRAPOLATION_RATIO:
                 continue
 
-            broken = klines[-1].close > nl_now * 1.01
+            line_at_break = nl_ref
+            broken = cross_idx is not None and klines[-1].close > line_at_break * 1.01
 
-            target = nl_now + (nl_now - head.price)
+            target = nl_right + (nl_right - head.price)
             stop = head.price * 0.98
 
             # --- 评分：左肩高于头20 + 右肩高于头20 + 左右肩对称20 + 突破40/10 ---
@@ -631,7 +643,7 @@ class HSBottomDetector(PivotPatternDetectorBase):
                 score=score,
                 confidence=self._confidence(score),
                 key_points=key_points,
-                neckline_price=round(nl_now, 4),
+                neckline_price=round(nl_right, 4),
                 # FIR-36：breakout_price = 突破日收盘价（未发生突破为 None），不再随当前价变化
                 breakout_price=evidence["breakout_close"],
                 target_price=round(target, 4),
@@ -660,11 +672,14 @@ class HSTopDetector(PivotPatternDetectorBase):
     4. 左右肩对称：|ls.price - rs.price| / ls.price ≤ 20%
     5. 颈线：左肩→头部之间最低的 swing low（左颈线点）与
        头部→右肩之间最低的 swing low（右颈线点）连线
-    6. 跌破确认：当前收盘 < 当前颈线值 * 0.99（FIR-39：原为 1.02）
+    6. 跌破确认：突破日收盘 < 突破日颈线值 * 0.99（FIR-39：原为 1.02）
     7. 右肩高点必须在颈线上方（FIR-39：右肩已在颈线外侧的结构不报告）
 
-    目标价 = 当前颈线值 - (头部价 - 当前颈线值)
+    目标价 = 右颈线值 - (头部价 - 右颈线值)
     止损   = 头部价 * 1.02
+
+    FIR-51：与头肩底对称，对外展示/目标使用右颈线点的固定值，突破证据
+    使用突破日当天的颈线值；不再把颈线外推到最新 bar。
     """
 
     @property
@@ -732,19 +747,26 @@ class HSTopDetector(PivotPatternDetectorBase):
 
             bstate = self._breakout_state(klines, rs.index, nl_fn, bullish=False, breakout_mult=0.99)
             stage = bstate["stage"]
+            cross_idx = bstate["cross_idx"]
             nl_now = nl_fn(len(klines) - 1)
+            nl_right = nl_fn(rn.index)
+            # FIR-51：目标/展示固定用右颈线点；突破证据用突破日颈线。
+            nl_ref = nl_fn(cross_idx) if cross_idx is not None else nl_right
 
             # --- FIR-24 guardrail 1b：倾斜颈线外推合理性（与头肩底对称） ---
-            # 头肩顶颈线应在头部下方；外推值必须为正，倾斜颈线外推不能比头部
-            # 低过 MAX_NECKLINE_EXTRAPOLATION_RATIO 倍（否则外推失控）。
-            if nl_now <= 0:
+            # 头肩顶颈部线应在头部下方；左右颈线点都不能高于头部。
+            # 向下 runaway 的斜率仍按旧规则用外推值过滤（FIR-24 既有假阳性）。
+            if nl_now <= 0 or nl_right >= head.price:
                 continue
-            if slope != 0.0 and nl_now < head.price / MAX_NECKLINE_EXTRAPOLATION_RATIO:
+            if cross_idx is not None and nl_ref >= head.price:
+                continue
+            if slope != 0.0 and min(nl_now, nl_ref) < head.price / MAX_NECKLINE_EXTRAPOLATION_RATIO:
                 continue
 
-            broken = klines[-1].close < nl_now * 0.99
+            line_at_break = nl_ref
+            broken = cross_idx is not None and klines[-1].close < line_at_break * 0.99
 
-            target = nl_now - (head.price - nl_now)
+            target = nl_right - (head.price - nl_right)
             stop = head.price * 1.02
 
             # --- 评分：左肩低于头20 + 右肩低于头20 + 左右肩对称20 + 跌破40/10 ---
@@ -770,7 +792,7 @@ class HSTopDetector(PivotPatternDetectorBase):
                 score=score,
                 confidence=self._confidence(score),
                 key_points=key_points,
-                neckline_price=round(nl_now, 4),
+                neckline_price=round(nl_right, 4),
                 # FIR-36：breakout_price = 突破日收盘价（未发生突破为 None），不再随当前价变化
                 breakout_price=evidence["breakout_close"],
                 target_price=round(target, 4),

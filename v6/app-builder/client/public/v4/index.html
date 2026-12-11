@@ -902,10 +902,17 @@ function confirmationEvidence(detail) {
     rows.push({ label: '收盘 > MA5', value: _boolText(ev.close_beyond_ma5, '是', '否') });
     rows.push({ label: 'MA5 斜率（5日）', value: _num2(ev.ma5_slope_5d) });
   } else if (NECKLINE_PATTERNS_UI.includes(pid)) {
-    rows.push({ label: ['hs_bottom','hs_top'].includes(pid) ? '颈线（右颈线点）' : '颈线（Core）', value: _num2(inst.neckline_price) });
-    rows.push({ label: ['hs_bottom','hs_top'].includes(pid) ? '突破判定线（突破日）' : '突破判定线', value: _num2(ev.breakout_line) });
-    if (ev.current_line != null) rows.push({ label: '今日判定线', value: _num2(ev.current_line) });
-    if (ev.breakout_occurred === true) {
+    const isHS = ['hs_bottom','hs_top'].includes(pid);
+    const broken = ev.breakout_occurred === true;
+    rows.push({ label: isHS ? '颈线（右颈线点）' : '颈线（Core）', value: _num2(inst.neckline_price) });
+    if (isHS) {
+      // 未突破时突破日线不存在，只展示今日判定线，避免同一数值重复标成两条线。
+      if (broken) rows.push({ label: '突破判定线（突破日）', value: _num2(ev.breakout_line) });
+      if (ev.current_line != null) rows.push({ label: '今日判定线', value: _num2(ev.current_line) });
+    } else {
+      rows.push({ label: '突破判定线', value: _num2(ev.breakout_line) });
+    }
+    if (broken) {
       rows.push({ label: '突破日', value: ev.breakout_date || '未提供' });
       rows.push({ label: '突破收盘', value: _num2(ev.breakout_close) });
       if (ev.bars_since_breakout != null) rows.push({ label: '突破后交易日', value: String(ev.bars_since_breakout) });
@@ -913,7 +920,9 @@ function confirmationEvidence(detail) {
       rows.push({ label: '突破', value: ev.breakout_occurred === false ? '尚未发生（Core: breakout_occurred=false）' : '未提供' });
     }
     const lineName = ev.current_line != null ? '今日判定线' : '判定线';
-    rows.push({ label: '收盘位置', value: _boolText(ev.close_beyond_breakout_line, `仍在${lineName}外侧`, `已回到${lineName}内侧`) });
+    rows.push({ label: '收盘位置', value: isHS && !broken
+      ? '位于判定线内侧'
+      : _boolText(ev.close_beyond_breakout_line, `仍在${lineName}外侧`, `已回到${lineName}内侧`) });
     rows.push({ label: '回到颈线内侧', value: ev.back_inside_neckline === true
       ? `是（连续 ${ev.days_back_inside != null ? ev.days_back_inside : '—'} 日）`
       : ev.back_inside_neckline === false ? '否' : '未提供' });

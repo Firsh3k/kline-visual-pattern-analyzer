@@ -192,6 +192,28 @@ function maTrendDoc() {
     assert.strictEqual(row().value, '未提供');
   });
 
+  await test('未突破头肩形态：只显示今日判定线，收盘写“位于判定线内侧”', async () => {
+    const p = page();
+    const detail = {
+      __category: 'price_pattern',
+      __py: {
+        pattern_id: 'hs_bottom', neckline_price: 96.44,
+        evidence: {
+          breakout_line: 93.69, current_line: 93.69, breakout_occurred: false,
+          close_beyond_breakout_line: false, back_inside_neckline: null,
+          days_back_inside: null, volume_confirmed: false,
+        },
+      },
+    };
+    const rows = p.x.confirmationEvidence(detail).rows;
+    const label = name => rows.filter(r => r.label === name);
+    assert.strictEqual(label('突破判定线（突破日）').length, 0, '未突破不应出现突破日判定线');
+    assert.strictEqual(label('今日判定线').length, 1);
+    assert.strictEqual(label('今日判定线')[0].value, '93.69');
+    assert.strictEqual(label('收盘位置')[0].value, '位于判定线内侧');
+    assert.ok(label('突破')[0].value.includes('尚未发生'));
+  });
+
   await test('RSI+KDJ 只描述观察结果，不出现“底部买入 / 顶部卖出”', async () => {
     const { html } = await render(DOCS.base_002436);
     const raw = html();

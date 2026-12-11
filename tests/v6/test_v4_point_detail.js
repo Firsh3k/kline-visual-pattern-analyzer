@@ -475,14 +475,24 @@ function matchOf(p, doc, pid) {
     assert.ok(String(title.textContent).includes('底背离'), '标题应为底背离，实际：' + title.textContent);
     assert.ok(!String(title.textContent).includes('顶背离'), '标题不应混入顶背离');
     assert.deepStrictEqual(Array.from(list.__pts, x => x.idx), [150, 225], '清单只列底背离两点');
+    assert.ok(Array.from(cf.__ctx.markers.segments).some(s => /颈线/.test(String(s.label || ''))),
+      '选中底背离后仍应保留主导形态的颈线线段');
+    assert.ok(Array.from(cf.__ctx.markers.lines).some(l => l.label === '目标'),
+      '选中底背离后仍应保留目标水平线');
+    assert.ok(cf.__ctx.markers.necklineRef, '选中底背离后应带颈线参考兜底数据');
     p.x.zoomToPattern('chartFull');
     let v = cf.__view;
     assert.ok(v.startIdx <= 150 && v.endIdx > 225, '放大应覆盖底背离两点');
     assert.ok(v.startIdx > 55, `放大不应把顶背离（30/55）框进来，实际起点 ${v.startIdx}`);
+    assert.ok(cf.calls.some(c => c.op === 'fillText' && /颈线/.test(String(c.args[0]))),
+      '放大底背离后仍应显示颈线数值');
 
     // 回全图后再点顶背离（idx 30）→ 切到顶组
+    cf.calls.length = 0;
     p.x.resetZoom('chartFull');
     assert.strictEqual(cf.__view.startIdx, 0, '回全图后起点归零');
+    assert.ok(cf.calls.some(c => c.op === 'fillText' && /颈线/.test(String(c.args[0]))),
+      '回到全图后仍应显示颈线数值');
     hit = divHits().find(h => h.pt.idx === 30);
     cf.onclick({ clientX: hit.x, clientY: hit.y });
     assert.ok(String(title.textContent).includes('顶背离'), '标题应切到顶背离，实际：' + title.textContent);
@@ -491,6 +501,38 @@ function matchOf(p, doc, pid) {
     v = cf.__view;
     assert.ok(v.startIdx <= 30 && v.endIdx > 55, '放大应覆盖顶背离两点');
     assert.ok(v.endIdx <= 150, `放大不应把底背离（150/225）框进来，实际终点 ${v.endIdx}`);
+  });
+
+  // ---------- P2-d. 头肩底背离放大：颈线线段在视图外时保留右颈线点水平参考线 ----------
+  await test('P2-d 头肩底背离放大：颈线线段不在视图时保留右颈线点水平参考线', async () => {
+    const p = page();
+    const doc = DOCS.hs_002594;
+    const data = p.x.docToV4Data(doc);
+    const div = {
+      topDivergence: 0, bottomDivergence: 45, detail: '底背离',
+      topPoints: [],
+      bottomPoints: [
+        { idx: 75, price: data[75].low, dif: -0.80, macd: -0.60 },
+        { idx: 90, price: data[90].low * 0.97, dif: -0.50, macd: -0.40 },
+      ],
+    };
+    p.sandbox.detectMACDDivergence = () => div;
+    p.x.renderAnalysis({ name: doc.name, code: doc.code, data }, null, null, { doc });
+    for (const fn of p.timeouts.splice(0)) await fn();
+
+    const cf = p.sandbox.document.getElementById('chartFull');
+    p.x.selectPattern('hs_bottom', 'bull');
+    assert.ok(p.x.selectDivergence('bottom'), '应能选中底背离');
+    p.x.zoomToPattern('chartFull');
+    assert.ok(cf.__view.startIdx > 50, `放大应落在右颈线点（idx 50）之后，实际起点 ${cf.__view.startIdx}`);
+    assert.ok(cf.__ctx.markers.necklineRef, '头肩底背离视图应带右颈线点参考数据');
+    assert.ok(cf.calls.some(c => c.op === 'fillText' && String(c.args[0]).includes('颈线（右颈线点）')),
+      '颈线线段在视图外时应显示右颈线点水平参考线');
+
+    cf.calls.length = 0;
+    p.x.resetZoom('chartFull');
+    assert.ok(cf.calls.some(c => c.op === 'fillText' && /颈线/.test(String(c.args[0]))),
+      '回到全图后仍应显示颈线数值');
   });
 
   // ---------- 标签宽度必须是有限正数（防止 NaN 造成假通过） ----------

@@ -21,7 +21,7 @@ const { loadPage, ROOT } = require('./v4_page_harness');
 
 const EXPORTS = ['docToV4Data', 'renderAnalysis', 'pyToV4Match', 'selectPattern', 'selectDivergence',
   'zoomToPattern', 'resetZoom', 'buildDivergenceMarkers', 'classifyReturn', 'conclusionOf',
-  'confirmationEvidence', 'pickDominant'];
+  'confirmationEvidence', 'pickDominant', 'buildMatchesFromDoc'];
 
 const PY = process.env.PYTHON || 'python3';
 const DOCS = JSON.parse(execFileSync(PY, [path.join(ROOT, 'tests', 'v6', 'r67_make_docs.py')],
@@ -170,6 +170,26 @@ function maTrendDoc() {
 
     const ma = topText((await render(maTrendDoc())).html());
     assert.ok(ma.includes('趋势参考，不构成形态确认'), '均线排列必须明确仅为趋势参考');
+  });
+
+  await test('确认依据：回到颈线内侧 true / false / 空值文案正确', async () => {
+    const p = page();
+    const { matches } = p.x.buildMatchesFromDoc(DOCS.base_002436);
+    const detail = matches.w_bottom;
+    const ev = detail.__py.evidence;
+    const row = () => p.x.confirmationEvidence(detail).rows.find(r => r.label === '回到颈线内侧');
+
+    ev.back_inside_neckline = false;
+    ev.days_back_inside = 0;
+    assert.strictEqual(row().value, '否', 'false 不能显示为“是”');
+
+    ev.back_inside_neckline = true;
+    ev.days_back_inside = 2;
+    assert.strictEqual(row().value, '是（连续 2 日）');
+
+    ev.back_inside_neckline = null;
+    ev.days_back_inside = null;
+    assert.strictEqual(row().value, '未提供');
   });
 
   await test('RSI+KDJ 只描述观察结果，不出现“底部买入 / 顶部卖出”', async () => {

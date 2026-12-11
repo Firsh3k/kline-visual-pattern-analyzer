@@ -29,6 +29,8 @@ def test_002959_neckline_uses_right_neck_point_not_extrapolation():
     assert result.neckline_price > head.price
     assert result.target_price == round(right.price + (right.price - head.price), 4) == 37.62
     assert result.target_price > result.neckline_price
+    assert result.evidence["breakout_line"] == 32.6331
+    assert result.evidence["current_line"] == 26.2701
 
 
 def test_002959_signal_line_ends_at_breakout_day_and_stays_in_chart():
@@ -64,6 +66,11 @@ def test_002959_hs_top_uses_right_neck_point_and_stays_in_chart():
     assert result.neckline_price < head.price
     assert result.target_price == round(right.price - (head.price - right.price), 4) == 28.4
     assert result.target_price < result.neckline_price
+    # 评分必须用今日判定线：39.45 < 39.8795，仍在今日判定线下方 → 100 分。
+    assert result.score == 100
+    assert result.evidence["breakout_line"] == 34.4753
+    assert result.evidence["current_line"] == 39.8795
+    assert result.evidence["close_beyond_breakout_line"] is True
 
     signals = build_signals({"hs_top": [result.to_dict()]}, _bar_rows(klines), ["hs_top"])
     line = next(l for l in signals["latest"]["hs_top"]["lines"] if l["kind"] == "neckline")

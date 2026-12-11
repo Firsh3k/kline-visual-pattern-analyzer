@@ -267,14 +267,19 @@ class PivotPatternDetectorBase(PatternDetector):
         neckline_fn: Callable[[int], float],
         breakout_mult: float,
         close_beyond_line: bool,
+        current_line: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """FIR-36 / FIR-32 D3：机器可读的突破证据（阶段语义不变）"""
+        """FIR-36 / FIR-32 D3：机器可读的突破证据（阶段语义不变）
+
+        `breakout_line` 固定为突破发生当天的判定线；`current_line` 为最新 bar 的
+        判定线（仅头肩形态传入）。评分使用 current_line，避免用历史线评估今日收盘。
+        """
         last = len(klines) - 1
         ci = state["cross_idx"]
         back = state["days_back_inside"]
         # 突破判定线必须是突破发生当天的线；未突破时才用最新 bar 的线。
         line_idx = ci if ci is not None else last
-        return {
+        ev = {
             "breakout_line": round(neckline_fn(line_idx) * breakout_mult, 4),
             "close_beyond_breakout_line": close_beyond_line,
             "breakout_occurred": ci is not None,
@@ -286,6 +291,9 @@ class PivotPatternDetectorBase(PatternDetector):
             "failed_break_days": 3,
             "volume_confirmed": self._volume_confirmed(klines),
         }
+        if current_line is not None:
+            ev["current_line"] = round(current_line, 4)
+        return ev
 
     # ---------- 颈线点定位辅助 ----------
 
@@ -614,18 +622,19 @@ class HSBottomDetector(PivotPatternDetectorBase):
             if slope != 0.0 and max(nl_now, nl_ref) > head.price * MAX_NECKLINE_EXTRAPOLATION_RATIO:
                 continue
 
-            line_at_break = nl_ref
-            broken = cross_idx is not None and klines[-1].close > line_at_break * 1.01
+            # 评分/当前确认用今日判定线；突破证据仍保留突破日判定线。
+            broken_today = cross_idx is not None and klines[-1].close > nl_now * 1.01
 
             target = nl_right + (nl_right - head.price)
             stop = head.price * 0.98
 
             # --- 评分：左肩高于头20 + 右肩高于头20 + 左右肩对称20 + 突破40/10 ---
-            score = 20 + 20 + 20 + (40 if broken else 10)
+            score = 20 + 20 + 20 + (40 if broken_today else 10)
             if stage == PatternStage.FAILED_BREAK:
                 score = max(10, score - 30)
 
-            evidence = self._breakout_evidence(klines, bstate, nl_fn, 1.01, broken)
+            evidence = self._breakout_evidence(
+                klines, bstate, nl_fn, 1.01, broken_today, current_line=nl_now * 1.01)
             key_points = [
                 PatternKeyPoint("左肩", ls.index, ls.date, ls.price, "左肩摆动低点"),
                 PatternKeyPoint("头", head.index, head.date, head.price, "头部摆动低点（最低）"),
@@ -763,18 +772,19 @@ class HSTopDetector(PivotPatternDetectorBase):
             if slope != 0.0 and min(nl_now, nl_ref) < head.price / MAX_NECKLINE_EXTRAPOLATION_RATIO:
                 continue
 
-            line_at_break = nl_ref
-            broken = cross_idx is not None and klines[-1].close < line_at_break * 0.99
+            # 评分/当前确认用今日判定线；突破证据仍保留突破日判定线。
+            broken_today = cross_idx is not None and klines[-1].close < nl_now * 0.99
 
             target = nl_right - (head.price - nl_right)
             stop = head.price * 1.02
 
             # --- 评分：左肩低于头20 + 右肩低于头20 + 左右肩对称20 + 跌破40/10 ---
-            score = 20 + 20 + 20 + (40 if broken else 10)
+            score = 20 + 20 + 20 + (40 if broken_today else 10)
             if stage == PatternStage.FAILED_BREAK:
                 score = max(10, score - 30)
 
-            evidence = self._breakout_evidence(klines, bstate, nl_fn, 0.99, broken)
+            evidence = self._breakout_evidence(
+                klines, bstate, nl_fn, 0.99, broken_today, current_line=nl_now * 0.99)
             key_points = [
                 PatternKeyPoint("左肩", ls.index, ls.date, ls.price, "左肩摆动高点"),
                 PatternKeyPoint("头", head.index, head.date, head.price, "头部摆动高点（最高）"),

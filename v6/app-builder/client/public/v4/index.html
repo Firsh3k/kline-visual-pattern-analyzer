@@ -903,7 +903,8 @@ function confirmationEvidence(detail) {
     rows.push({ label: 'MA5 斜率（5日）', value: _num2(ev.ma5_slope_5d) });
   } else if (NECKLINE_PATTERNS_UI.includes(pid)) {
     rows.push({ label: ['hs_bottom','hs_top'].includes(pid) ? '颈线（右颈线点）' : '颈线（Core）', value: _num2(inst.neckline_price) });
-    rows.push({ label: '突破判定线', value: _num2(ev.breakout_line) });
+    rows.push({ label: ['hs_bottom','hs_top'].includes(pid) ? '突破判定线（突破日）' : '突破判定线', value: _num2(ev.breakout_line) });
+    if (ev.current_line != null) rows.push({ label: '今日判定线', value: _num2(ev.current_line) });
     if (ev.breakout_occurred === true) {
       rows.push({ label: '突破日', value: ev.breakout_date || '未提供' });
       rows.push({ label: '突破收盘', value: _num2(ev.breakout_close) });
@@ -911,10 +912,11 @@ function confirmationEvidence(detail) {
     } else {
       rows.push({ label: '突破', value: ev.breakout_occurred === false ? '尚未发生（Core: breakout_occurred=false）' : '未提供' });
     }
-    rows.push({ label: '收盘位置', value: _boolText(ev.close_beyond_breakout_line, '仍在判定线外侧', '已回到判定线内侧') });
+    const lineName = ev.current_line != null ? '今日判定线' : '判定线';
+    rows.push({ label: '收盘位置', value: _boolText(ev.close_beyond_breakout_line, `仍在${lineName}外侧`, `已回到${lineName}内侧`) });
     rows.push({ label: '回到颈线内侧', value: ev.back_inside_neckline === true
       ? `是（连续 ${ev.days_back_inside != null ? ev.days_back_inside : '—'} 日）`
-      : _boolText(ev.back_inside_neckline, '否', '是') });
+      : ev.back_inside_neckline === false ? '否' : '未提供' });
     rows.push({ label: '量能确认', value: _boolText(ev.volume_confirmed, '是（Core 判定已确认）', '否（Core 判定未确认）') });
   } else if (PLATFORM_PATTERNS_UI.includes(pid)) {
     rows.push({ label: '平台区间', value: `${ev.platform_start_date || '未提供'} ~ ${ev.platform_end_date || '未提供'}` });

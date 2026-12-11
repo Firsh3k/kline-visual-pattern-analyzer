@@ -503,7 +503,7 @@
    "calendar_status": "verified",
    "data_hash": "4fad83bea02532788265853e97cbfd500cca67adb0428f6c92c8468a31619142",
    "request_as_of": null,
-   "result_sha256": "71f4186f180355c857013114f40e5ab8a2354dcc6b2c2e082579ab6aec522414",
+   "result_sha256": "55fbd088f236df80dce7203bed39e7e4274080cd16cc645a8879ce0a62bc3e0b",
    "session_state": "close_confirmed",
    "signals": {
     "dominant": {
@@ -541,11 +541,11 @@
       "lines": [
        {
         "idx1": 14,
-        "idx2": 99,
+        "idx2": 50,
         "kind": "neckline",
         "label": "颈线",
         "price1": 99.14,
-        "price2": 92.765
+        "price2": 96.44
        }
       ],
       "order": 2,
@@ -741,7 +741,7 @@
      }
     },
     "rule_version": "signals-1",
-    "signals_sha256": "22bd8eb271180323f27d31e75fb390337527223e96d9cc95e1ac75fdf3792118"
+    "signals_sha256": "fd9145f13e423aabcf5ed301b52120147d28d92adb745b96a52d081177ffdab5"
    },
    "summary": {
     "adjustment": "qfq",
@@ -916,7 +916,7 @@
       "stage": "forming"
      }
     },
-    "result_sha256": "71f4186f180355c857013114f40e5ab8a2354dcc6b2c2e082579ab6aec522414",
+    "result_sha256": "55fbd088f236df80dce7203bed39e7e4274080cd16cc645a8879ce0a62bc3e0b",
     "session_state": "close_confirmed",
     "signal_rule_version": "signals-1",
     "stale": true
@@ -928,7 +928,7 @@
    "calendar_status": "verified",
    "data_hash": "a204007e5c2610ac7fc912d1879d481921b7e8720d08f9fc8fb3c28114c45361",
    "request_as_of": null,
-   "result_sha256": "dd830ecdf7ae52a9caeaf4fbb4d353549c1aae6a171f1011a0d7e074a568a9dd",
+   "result_sha256": "02d9e506ceb61fb204d37d182a6dbf93328ae3483960f879baeabd1e43edbeeb",
    "session_state": "close_confirmed",
    "signals": {
     "dominant": {
@@ -966,11 +966,11 @@
       "lines": [
        {
         "idx1": 14,
-        "idx2": 99,
+        "idx2": 44,
         "kind": "neckline",
         "label": "颈线",
         "price1": 1300.98,
-        "price2": 985.1496
+        "price2": 1189.5104
        }
       ],
       "order": 2,
@@ -1127,7 +1127,7 @@
      }
     },
     "rule_version": "signals-1",
-    "signals_sha256": "0bfd0082682185b65f65dad18e517533fe4aa545ab6b18282d9305951db0396b"
+    "signals_sha256": "ab2ae106d816910d262f78780402f8e95a4fb17ff07f0f5d4dbe527efaac12a3"
    },
    "summary": {
     "adjustment": "qfq",
@@ -1263,7 +1263,7 @@
       "stage": "retest"
      }
     },
-    "result_sha256": "dd830ecdf7ae52a9caeaf4fbb4d353549c1aae6a171f1011a0d7e074a568a9dd",
+    "result_sha256": "02d9e506ceb61fb204d37d182a6dbf93328ae3483960f879baeabd1e43edbeeb",
     "session_state": "close_confirmed",
     "signal_rule_version": "signals-1",
     "stale": true

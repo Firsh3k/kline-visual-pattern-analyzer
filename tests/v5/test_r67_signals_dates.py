@@ -241,14 +241,25 @@ def _hs_cases():
                 yield d, pid, r
 
 
-def test_hs_segment_passes_through_right_neck_point():
+def test_hs_segment_ends_at_right_neck_or_breakout_day():
     seen = 0
     for d, pid, r in _hs_cases():
         line = S._lines(pid, r, d["bars"])[0]
         kp = {k["name"]: k for k in r["key_points"]}
         ln, rn = kp["左颈线点"], kp["右颈线点"]
         assert (line["idx1"], line["price1"]) == (ln["index"], round(ln["price"], 4))
-        assert (line["idx2"], line["price2"]) == (len(d["bars"]) - 1, round(r["neckline_price"], 4))
+
+        end = rn["index"]
+        bd = (r.get("evidence") or {}).get("breakout_date")
+        if (r.get("evidence") or {}).get("breakout_occurred") is True and bd:
+            ci = next((i for i, b in enumerate(d["bars"]) if b[0] == bd), None)
+            if ci is not None:
+                end = max(end, ci)
+        assert line["idx2"] == end
+        at_end = rn["price"] if end == rn["index"] else (
+            ln["price"] + (rn["price"] - ln["price"]) * (end - ln["index"]) / (rn["index"] - ln["index"]))
+        assert abs(line["price2"] - at_end) < 0.01
+
         at = line["price1"] + (line["price2"] - line["price1"]) * (rn["index"] - line["idx1"]) / (line["idx2"] - line["idx1"])
         assert abs(at - rn["price"]) < 0.01, (pid, at, rn["price"])
         seen += 1
@@ -258,7 +269,8 @@ def test_hs_segment_passes_through_right_neck_point():
 def test_002594_hs_bottom_segment_matches_qa_numbers():
     d = _doc("002594", _rows(ROOT / "data" / "002594.csv", yyyymmdd=True))
     line = d["signals"]["latest"]["hs_bottom"]["lines"][0]
-    assert (line["idx1"], line["price1"], line["idx2"], line["price2"]) == (14, 99.14, 99, 92.765)
+    # 未突破：线段只到右颈线点（idx 50），不再外推到最后一根 99。
+    assert (line["idx1"], line["price1"], line["idx2"], line["price2"]) == (14, 99.14, 50, 96.44)
 
 
 def test_w_and_platform_segments_horizontal():

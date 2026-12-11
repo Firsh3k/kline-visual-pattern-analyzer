@@ -754,7 +754,7 @@ const SHORT_POINT_LABEL = {
 };
 const POINT_SHORT_MAX = 5;   // 兜底：未知点名截断到 5 字，保持主图可读
 
-function pyToV4Match(inst, sig, isUS) {
+function pyToV4Match(inst, sig, isUS, lastClose) {
   // fail-closed：未知方向 / 阶段 / 类别 / 缺分数一律抛错，不套“构建中”等默认文案（R67-4）
   pyAssert(sig && typeof sig === 'object', `${inst && inst.pattern_id} 缺少信号层数据`);
   const dir = inst.direction;
@@ -785,9 +785,12 @@ function pyToV4Match(inst, sig, isUS) {
     }
   }
   const points = [];
-  if (inst.neckline_price != null) points.push({ label: PLATFORM_PATTERNS_UI.includes(inst.pattern_id) ? '平台判定线' : '颈线位', value: Number(inst.neckline_price).toFixed(2) });
+  const targetAchieved = inst.target_price != null && Number.isFinite(lastClose)
+    && ((dir === 'bull' && lastClose >= Number(inst.target_price))
+     || (dir === 'bear' && lastClose <= Number(inst.target_price)));
+  if (inst.neckline_price != null) points.push({ label: PLATFORM_PATTERNS_UI.includes(inst.pattern_id) ? '平台判定线' : (['hs_bottom','hs_top'].includes(inst.pattern_id) ? '颈线（右颈线点）' : '颈线位'), value: Number(inst.neckline_price).toFixed(2) });
   if (inst.breakout_price != null) points.push({ label: (PLATFORM_PATTERNS_UI.includes(inst.pattern_id) && dir === 'bear') ? '破位价' : '突破价', value: Number(inst.breakout_price).toFixed(2) });
-  if (inst.target_price != null) points.push({ label: '目标位', value: Number(inst.target_price).toFixed(2) });
+  if (inst.target_price != null) points.push({ label: targetAchieved ? '目标位（已超过）' : '目标位', value: Number(inst.target_price).toFixed(2) });
   if (inst.stop_loss != null) points.push({ label: '失效参考', value: Number(inst.stop_loss).toFixed(2) });
   // 关键点 idx 基于 doc.bars（与图表同源）；颈线 / 平台线段由 Python 给出两端锚点，前端原样绘制（R67-2）。
   const markers = { points: [], lines: [], segments: [] };
@@ -835,7 +838,8 @@ function buildMatchesFromDoc(doc) {
   const matches = {};
   const bearMatches = {};
   const _usDoc = isUSCode(doc && (doc.code || doc.symbol) || '');
-  const conv = pid => { const x = latestInstance(doc, pid); return x ? pyToV4Match(x.inst, x.sig, _usDoc) : pyEmptyMatch(); };
+  const _lastClose = Array.isArray(doc && doc.bars) && doc.bars.length ? Number(doc.bars[doc.bars.length - 1][4]) : NaN;
+  const conv = pid => { const x = latestInstance(doc, pid); return x ? pyToV4Match(x.inst, x.sig, _usDoc, _lastClose) : pyEmptyMatch(); };
   PY_BULL_IDS.forEach(pid => { matches[pid] = conv(pid); });
   PY_BEAR_IDS.forEach(pid => { bearMatches[pid] = conv(pid); });
   return { matches, bearMatches };
@@ -898,19 +902,29 @@ function confirmationEvidence(detail) {
     rows.push({ label: '收盘 > MA5', value: _boolText(ev.close_beyond_ma5, '是', '否') });
     rows.push({ label: 'MA5 斜率（5日）', value: _num2(ev.ma5_slope_5d) });
   } else if (NECKLINE_PATTERNS_UI.includes(pid)) {
-    rows.push({ label: '颈线（Core）', value: _num2(inst.neckline_price) });
-    rows.push({ label: '突破判定线', value: _num2(ev.breakout_line) });
-    if (ev.breakout_occurred === true) {
+    const isHS = ['hs_bottom','hs_top'].includes(pid);
+    const broken = ev.breakout_occurred === true;
+    rows.push({ label: isHS ? '颈线（右颈线点）' : '颈线（Core）', value: _num2(inst.neckline_price) });
+    if (isHS) {
+      // 未突破时突破日线不存在，只展示今日判定线，避免同一数值重复标成两条线。
+      if (broken) rows.push({ label: '突破判定线（突破日）', value: _num2(ev.breakout_line) });
+      if (ev.current_line != null) rows.push({ label: '今日判定线', value: _num2(ev.current_line) });
+    } else {
+      rows.push({ label: '突破判定线', value: _num2(ev.breakout_line) });
+    }
+    if (broken) {
       rows.push({ label: '突破日', value: ev.breakout_date || '未提供' });
       rows.push({ label: '突破收盘', value: _num2(ev.breakout_close) });
       if (ev.bars_since_breakout != null) rows.push({ label: '突破后交易日', value: String(ev.bars_since_breakout) });
+      const lineName = ev.current_line != null ? '今日判定线' : '判定线';
+      rows.push({ label: '收盘位置', value: _boolText(ev.close_beyond_breakout_line, `仍在${lineName}外侧`, `已回到${lineName}内侧`) });
     } else {
+      // 未记录突破事件时，Core 的 close_beyond_breakout_line 不代表今天的真实位置，直接省略。
       rows.push({ label: '突破', value: ev.breakout_occurred === false ? '尚未发生（Core: breakout_occurred=false）' : '未提供' });
     }
-    rows.push({ label: '收盘位置', value: _boolText(ev.close_beyond_breakout_line, '仍在判定线外侧', '已回到判定线内侧') });
     rows.push({ label: '回到颈线内侧', value: ev.back_inside_neckline === true
       ? `是（连续 ${ev.days_back_inside != null ? ev.days_back_inside : '—'} 日）`
-      : _boolText(ev.back_inside_neckline, '否', '是') });
+      : ev.back_inside_neckline === false ? '否' : '未提供' });
     rows.push({ label: '量能确认', value: _boolText(ev.volume_confirmed, '是（Core 判定已确认）', '否（Core 判定未确认）') });
   } else if (PLATFORM_PATTERNS_UI.includes(pid)) {
     rows.push({ label: '平台区间', value: `${ev.platform_start_date || '未提供'} ~ ${ev.platform_end_date || '未提供'}` });

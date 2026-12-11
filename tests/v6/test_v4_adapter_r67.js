@@ -132,7 +132,7 @@ function xAxisFor(startIdx, n) {
 
   console.log('R67-2：倾斜颈线按 Python 锚点绘制');
 
-  await test('002594 头肩底：线段 (14, 99.14) → (99, 92.765)，经过右颈线点 (50, 96.44)', () => {
+  await test('002594 头肩底：线段 (14, 99.14) → (50, 96.44)，止于右颈线点', () => {
     const doc = DOCS.hs_002594;
     const p = page();
     const { matches } = p.x.buildMatchesFromDoc(doc);
@@ -140,14 +140,14 @@ function xAxisFor(startIdx, n) {
     assert.ok(m.__py, '应有头肩底实例');
     const seg = m.markers.segments.find(s => s.label === '颈线');
     assert.ok(seg, 'adapter 必须输出颈线线段（不是单一水平价格）');
-    assert.deepStrictEqual([seg.idx1, seg.price1, seg.idx2, seg.price2], [14, 99.14, 99, 92.765]);
+    assert.deepStrictEqual([seg.idx1, seg.price1, seg.idx2, seg.price2], [14, 99.14, 50, 96.44]);
     assert.ok(!m.markers.lines.some(l => /颈线/.test(l.label)), '颈线不得再作为水平线输出');
     const rn = m.__py.key_points.find(k => k.name === '右颈线点');
     const atRn = seg.price1 + (seg.price2 - seg.price1) * (rn.index - seg.idx1) / (seg.idx2 - seg.idx1);
     assert.ok(Math.abs(atRn - rn.price) < 0.01, `线段在右颈线点处 ${atRn} ≠ ${rn.price}`);
   });
 
-  await test('drawKline 实际画出倾斜线：两端 y 对应 99.14 / 92.765，中点经过右颈线点', () => {
+  await test('drawKline 实际画出倾斜线：两端 y 对应 99.14 / 96.44，止于右颈线点', () => {
     const doc = DOCS.hs_002594;
     const p = page();
     const { matches } = p.x.buildMatchesFromDoc(doc);
@@ -157,9 +157,9 @@ function xAxisFor(startIdx, n) {
     p.x.drawKline(cv, data, null, 0, data.length, false, markers);
     const y = priceAxis(cv.calls), x = xAxisFor(0, data.length);
     const segs = dashedSegments(cv.calls);
-    const neck = segs.find(s => Math.abs(s.x1 - x(14)) < 0.01 && Math.abs(s.x2 - x(99)) < 0.01);
-    assert.ok(neck, '没有从左颈线点画到最后一根的线段：' + JSON.stringify(segs));
-    assert.ok(Math.abs(neck.y1 - y(99.14)) < 0.05 && Math.abs(neck.y2 - y(92.765)) < 0.05, '两端价格不对');
+    const neck = segs.find(s => Math.abs(s.x1 - x(14)) < 0.01 && Math.abs(s.x2 - x(50)) < 0.01);
+    assert.ok(neck, '没有从左颈线点画到右颈线点的线段：' + JSON.stringify(segs));
+    assert.ok(Math.abs(neck.y1 - y(99.14)) < 0.05 && Math.abs(neck.y2 - y(96.44)) < 0.05, '两端价格不对');
     assert.ok(Math.abs(neck.y1 - neck.y2) > 5, '颈线被画成水平线');
     const yAt50 = neck.y1 + (neck.y2 - neck.y1) * (x(50) - neck.x1) / (neck.x2 - neck.x1);
     assert.ok(Math.abs(yAt50 - y(96.44)) < 0.05, '线段不经过右颈线点');
@@ -177,8 +177,8 @@ function xAxisFor(startIdx, n) {
     const y = priceAxis(cv.calls), x = xAxisFor(start, 60);
     const neck = dashedSegments(cv.calls).find(s => Math.abs(s.x1 - x(start)) < 0.01);
     assert.ok(neck, '裁剪后的颈线段缺失');
-    const expected = 99.14 + (92.765 - 99.14) * (start - 14) / (99 - 14);
-    assert.ok(Math.abs(neck.y1 - y(expected)) < 0.05 && Math.abs(neck.y2 - y(92.765)) < 0.05);
+    const expected = 99.14 + (96.44 - 99.14) * (start - 14) / (50 - 14);
+    assert.ok(Math.abs(neck.y1 - y(expected)) < 0.05 && Math.abs(neck.y2 - y(96.44)) < 0.05);
   });
 
   await test('W 底颈线保持水平（颈线点 → 最后一根）', () => {

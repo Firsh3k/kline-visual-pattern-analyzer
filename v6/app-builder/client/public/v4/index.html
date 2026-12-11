@@ -1903,9 +1903,18 @@ function drawKline(canvas, data, ind, startIdx, endIdx, showMA, markers, opts) {
   // 线段（颈线 / 平台线）只取可见区间内的两端价格
   const visibleSegs = (markers && markers.segments ? markers.segments : [])
     .map(seg => clipSegment(seg, startIdx, endIdx - 1)).filter(Boolean);
+  // 背离视图里形态颈线线段可能完全在放大区间之外（如头肩形态的右颈线点在更早的日期）。
+  // 这时仍保留右颈线点的价格水平作为背景参考，避免切到背离后颈线数值凭空消失。
+  const necklineRef = markers && markers.necklineRef ? markers.necklineRef : null;
+  const hasVisibleNeckline = visibleSegs.some(v => /颈线/.test(String(v.seg.label || '')));
+  const refLines = (necklineRef && !hasVisibleNeckline) ? [necklineRef] : [];
   visibleSegs.forEach(v => {
     maxP = Math.max(maxP, v.p1, v.p2);
     minP = Math.min(minP, v.p1, v.p2);
+  });
+  refLines.forEach(l => {
+    maxP = Math.max(maxP, l.price);
+    minP = Math.min(minP, l.price);
   });
   maxP *= 1.02; minP *= 0.98;
   const pRange = maxP - minP || 1;
@@ -2009,6 +2018,23 @@ function drawKline(canvas, data, ind, startIdx, endIdx, showMA, markers, opts) {
       ctx.font = 'bold 11px sans-serif';
       ctx.textAlign = 'left';
       ctx.fillText(v.seg.label + ' ' + v.p2.toFixed(2), W - padR + 4, y2 + 4);
+    });
+    // 颈线线段不在当前视图时，用右颈线点的水平参考线兜底（仅背离视图会带 necklineRef）
+    refLines.forEach(line => {
+      const y = padT + (maxP - line.price) / pRange * priceH;
+      if (y < padT || y > padT + priceH) return;
+      ctx.strokeStyle = line.color || '#f39c12';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(W - padR, y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = line.color || '#f39c12';
+      ctx.font = 'bold 11px sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(line.label + ' ' + line.price.toFixed(2), W - padR + 4, y + 4);
     });
     // 关键点（左底、右底、左肩、头部、右肩等）：只画短标签，完整日期/价格/说明点一下再看
     if (markers.points) {
@@ -3428,18 +3454,35 @@ function selectionLabel() {
   return _patternName(S.pid);
 }
 
-// 当前所选形态的标注（背离组 = 只有背离点；形态组 = 该形态点位 + 线段 + 目标/止损）
+// 当前所选形态的标注（背离组 = 背离点 + 主导形态的颈线/目标/止损作为背景；
+// 形态组 = 该形态点位 + 线段 + 目标/止损）
 function _selectedGroup() {
   const S = CHART_SEL;
-  if (!S) return { points: [], segments: [], lines: [] };
+  if (!S) return { points: [], segments: [], lines: [], necklineRef: null };
   if (S.mode === 'divergence') {
     const g = (S.div.groups && S.div.groups[S.divSide]) || null;
-    return g ? { points: g.points, segments: g.segments, lines: [] }
-      : { points: S.div.points, segments: S.div.segments, lines: [] };
+    const bag = S.dir === 'bear' ? S.bearMatches : S.matches;
+    const m = S.pid ? bag[S.pid] : null;
+    const base = m ? buildPatternMarkers(m, m.__confirmed, m.__dir) : { points: [], segments: [], lines: [] };
+    // 背离是技术辅助，不能把主导形态的颈线价格锚点一起抹掉。
+    // 颈线线段仍交给 drawKline 按当前视图裁剪；若线段完全在视图外，
+    // 用右颈线点补一条水平参考线（见 drawKline 的 necklineRef）。
+    const neck = (base.segments || []).find(sg => /颈线/.test(String(sg.label || '')));
+    const isHS = /^hs_/.test(String(S.pid || ''));
+    return {
+      points: g ? g.points : S.div.points,
+      segments: base.segments || [],
+      lines: base.lines || [],
+      necklineRef: neck ? {
+        price: neck.price2,
+        label: isHS ? '颈线（右颈线点）' : '颈线',
+        color: neck.color || '#f39c12',
+      } : null,
+    };
   }
   const bag = S.dir === 'bear' ? S.bearMatches : S.matches;
   const m = S.pid ? bag[S.pid] : null;
-  return m ? buildPatternMarkers(m, m.__confirmed, m.__dir) : { points: [], segments: [], lines: [] };
+  return m ? buildPatternMarkers(m, m.__confirmed, m.__dir) : { points: [], segments: [], lines: [], necklineRef: null };
 }
 
 function applySelection(resetView) {
@@ -3459,8 +3502,10 @@ function applySelection(resetView) {
   });
   const markers = {
     points: drawPoints,
-    segments: S.mode === 'divergence' ? (S.div.segments || []) : (group.segments || []).concat(S.div.segments || []),
+    // 背离视图下 group.segments 已带主导形态的颈线线段；再叠加背离线段。
+    segments: (group.segments || []).concat(S.div.segments || []),
     lines: group.lines || [],
+    necklineRef: group.necklineRef || null,
   };
   const cf = document.getElementById('chartFull'), c6 = document.getElementById('chart60');
   if (!cf || !c6) return;

@@ -192,26 +192,29 @@ function maTrendDoc() {
     assert.strictEqual(row().value, '未提供');
   });
 
-  await test('未突破头肩形态：只显示今日判定线，收盘写“位于判定线内侧”', async () => {
+  await test('未记录突破事件：只保留今日判定线，省略收盘位置（含收盘在线外）', async () => {
     const p = page();
-    const detail = {
+    const make = (pattern_id, neckline_price, current_line) => ({
       __category: 'price_pattern',
       __py: {
-        pattern_id: 'hs_bottom', neckline_price: 96.44,
+        pattern_id, neckline_price,
         evidence: {
-          breakout_line: 93.69, current_line: 93.69, breakout_occurred: false,
+          breakout_line: current_line, current_line, breakout_occurred: false,
           close_beyond_breakout_line: false, back_inside_neckline: null,
           days_back_inside: null, volume_confirmed: false,
         },
       },
-    };
-    const rows = p.x.confirmationEvidence(detail).rows;
-    const label = name => rows.filter(r => r.label === name);
-    assert.strictEqual(label('突破判定线（突破日）').length, 0, '未突破不应出现突破日判定线');
-    assert.strictEqual(label('今日判定线').length, 1);
-    assert.strictEqual(label('今日判定线')[0].value, '93.69');
-    assert.strictEqual(label('收盘位置')[0].value, '位于判定线内侧');
-    assert.ok(label('突破')[0].value.includes('尚未发生'));
+    });
+    // 002594 冻结行情；以及右肩后收盘一直在颈线外、Core 未记录突破事件的场景。
+    for (const d of [make('hs_bottom', 96.44, 93.69), make('hs_bottom', 100, 96.96)]) {
+      const rows = p.x.confirmationEvidence(d).rows;
+      const label = name => rows.filter(r => r.label === name);
+      assert.strictEqual(label('突破判定线（突破日）').length, 0, '未突破不应出现突破日判定线');
+      assert.strictEqual(label('今日判定线').length, 1);
+      assert.strictEqual(label('今日判定线')[0].value, Number(d.__py.evidence.current_line).toFixed(2));
+      assert.strictEqual(label('收盘位置').length, 0, '未记录突破事件时不得判断收盘在内侧/外侧');
+      assert.ok(label('突破')[0].value.includes('尚未发生'));
+    }
   });
 
   await test('RSI+KDJ 只描述观察结果，不出现“底部买入 / 顶部卖出”', async () => {

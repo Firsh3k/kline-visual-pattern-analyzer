@@ -19,6 +19,7 @@ from core import analysis as A  # noqa: E402
 from core.signals import build_signals  # noqa: E402
 
 NOW = datetime(2026, 10, 19, 12, 40, tzinfo=A.CN_TZ)
+HS_002959_NOW = datetime(2026, 12, 11, 12, 0, tzinfo=A.CN_TZ)
 
 
 def _rows(path, yyyymmdd=False):
@@ -31,6 +32,12 @@ def _rows(path, yyyymmdd=False):
     return out
 
 
+def _json_rows(path):
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    return [{"day": r["date"], **{k: float(r[k]) for k in ("open", "high", "low", "close", "volume")}}
+            for r in data]
+
+
 def _finish(doc):
     doc["signals"] = json.loads(json.dumps(build_signals(doc["core"]["patterns"], doc["bars"], A.PATTERN_ORDER)))
     doc["summary"] = A.pattern_summary(doc)
@@ -38,8 +45,8 @@ def _finish(doc):
     return doc
 
 
-def _doc(code, rows):
-    return _finish(A.analyze(code, rows, adjustment="qfq", provenance={"source": "fixture"}, now=NOW))
+def _doc(code, rows, now=NOW):
+    return _finish(A.analyze(code, rows, adjustment="qfq", provenance={"source": "fixture"}, now=now))
 
 
 def _with_w_bottom(base, evidence):
@@ -58,9 +65,11 @@ def _with_w_bottom(base, evidence):
 def main():
     base = _doc("002436", _rows(ROOT / "tests/v5/fixtures/002436_qfq_20261013.csv"))
     hs = _doc("002594", _rows(ROOT / "data/002594.csv", yyyymmdd=True))
+    hs_002959 = _doc("002959", _json_rows(ROOT / "tests/v5/fixtures/002959_hs_bottom_steep_neckline.json"), now=HS_002959_NOW)
     cases = {
         "base_002436": base,
         "hs_002594": hs,
+        "hs_002959": hs_002959,
         # QA R67-1 复现：post_break，但缩量 + 已回到颈线内侧 2 日
         "w_post_break_unconfirmed": _with_w_bottom(base, {
             "volume_confirmed": False, "back_inside_neckline": True, "days_back_inside": 2,

@@ -1870,6 +1870,22 @@ function clipSegment(seg, lo, hi) {
   return { seg, i1, i2, p1: at(i1), p2: at(i2) };
 }
 
+// 右侧价位标签：优先放在绘图区外；文字过长（如“颈线（右颈线点） 34.76”）
+// 时改为画布内右对齐，避免在 320 / 390px 屏幕上被右边缘截断。
+function drawRightPriceLabel(ctx, text, color, y, W, padR) {
+  const label = String(text);
+  ctx.fillStyle = color;
+  ctx.font = 'bold 11px sans-serif';
+  const width = ctx.measureText(label).width;
+  if (width <= padR - 8) {
+    ctx.textAlign = 'left';
+    ctx.fillText(label, W - padR + 4, y + 4);
+  } else {
+    ctx.textAlign = 'right';
+    ctx.fillText(label, W - 4, y + 4);
+  }
+}
+
 function drawKline(canvas, data, ind, startIdx, endIdx, showMA, markers, opts) {
   const dpr = window.devicePixelRatio || 1;
   const rect = canvas.getBoundingClientRect();
@@ -1993,11 +2009,8 @@ function drawKline(canvas, data, ind, startIdx, endIdx, showMA, markers, opts) {
         ctx.lineTo(W - padR, y);
         ctx.stroke();
         ctx.setLineDash([]);
-        // 右侧标签
-        ctx.fillStyle = line.color || '#f39c12';
-        ctx.font = 'bold 11px sans-serif';
-        ctx.textAlign = 'left';
-        ctx.fillText(line.label + ' ' + line.price.toFixed(2), W - padR + 4, y + 4);
+        // 右侧标签：按实测文字宽度决定外置或画布内右对齐
+        drawRightPriceLabel(ctx, line.label + ' ' + line.price.toFixed(2), line.color || '#f39c12', y, W, padR);
       });
     }
     // 线段（R67-2）：Python 给出两端锚点 (idx1,price1)→(idx2,price2)，倾斜颈线按原斜率绘制
@@ -2014,10 +2027,7 @@ function drawKline(canvas, data, ind, startIdx, endIdx, showMA, markers, opts) {
       ctx.lineTo(x2, y2);
       ctx.stroke();
       ctx.setLineDash([]);
-      ctx.fillStyle = v.seg.color || '#f39c12';
-      ctx.font = 'bold 11px sans-serif';
-      ctx.textAlign = 'left';
-      ctx.fillText(v.seg.label + ' ' + v.p2.toFixed(2), W - padR + 4, y2 + 4);
+      drawRightPriceLabel(ctx, v.seg.label + ' ' + v.p2.toFixed(2), v.seg.color || '#f39c12', y2, W, padR);
     });
     // 颈线线段不在当前视图时，用右颈线点的水平参考线兜底（仅背离视图会带 necklineRef）
     refLines.forEach(line => {
@@ -2031,10 +2041,7 @@ function drawKline(canvas, data, ind, startIdx, endIdx, showMA, markers, opts) {
       ctx.lineTo(W - padR, y);
       ctx.stroke();
       ctx.setLineDash([]);
-      ctx.fillStyle = line.color || '#f39c12';
-      ctx.font = 'bold 11px sans-serif';
-      ctx.textAlign = 'left';
-      ctx.fillText(line.label + ' ' + line.price.toFixed(2), W - padR + 4, y + 4);
+      drawRightPriceLabel(ctx, line.label + ' ' + line.price.toFixed(2), line.color || '#f39c12', y, W, padR);
     });
     // 关键点（左底、右底、左肩、头部、右肩等）：只画短标签，完整日期/价格/说明点一下再看
     if (markers.points) {
@@ -3263,6 +3270,8 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
       mode: 'pattern',
       pid: dominant ? dominant.id : (best ? best.id : null),
       dir: dominant ? dominant.type : 'bull',
+      dominantPid: dominant ? dominant.id : null,
+      dominantDir: dominant ? dominant.type : null,
     };
     applySelection(true);
   }, 50);
@@ -3461,20 +3470,26 @@ function _selectedGroup() {
   if (!S) return { points: [], segments: [], lines: [], necklineRef: null };
   if (S.mode === 'divergence') {
     const g = (S.div.groups && S.div.groups[S.divSide]) || null;
-    const bag = S.dir === 'bear' ? S.bearMatches : S.matches;
-    const m = S.pid ? bag[S.pid] : null;
+    // 背离背景固定取“顶部主导形态”，不能跟随上次点选的其它形态；
+    // 否则先点 M 头再点背离时，图上会出现与顶部结论不一致的价位。
+    const basePid = S.dominantPid;
+    const baseDir = S.dominantDir;
+    const bag = baseDir === 'bear' ? S.bearMatches : S.matches;
+    const m = basePid ? bag[basePid] : null;
     const base = m ? buildPatternMarkers(m, m.__confirmed, m.__dir) : { points: [], segments: [], lines: [] };
     // 背离是技术辅助，不能把主导形态的颈线价格锚点一起抹掉。
     // 颈线线段仍交给 drawKline 按当前视图裁剪；若线段完全在视图外，
-    // 用右颈线点补一条水平参考线（见 drawKline 的 necklineRef）。
+    // 用 Core 的右颈线点价格补一条水平参考线（见 drawKline 的 necklineRef）。
+    // 注意不能取线段终点：已突破头肩形态的线段会延伸到突破日，终点价低于右颈线点。
     const neck = (base.segments || []).find(sg => /颈线/.test(String(sg.label || '')));
-    const isHS = /^hs_/.test(String(S.pid || ''));
+    const rightNeck = m && m.__py && _isNum(m.__py.neckline_price) ? Number(m.__py.neckline_price) : null;
+    const isHS = /^hs_/.test(String(basePid || ''));
     return {
       points: g ? g.points : S.div.points,
       segments: base.segments || [],
       lines: base.lines || [],
-      necklineRef: neck ? {
-        price: neck.price2,
+      necklineRef: (neck && rightNeck != null) ? {
+        price: rightNeck,
         label: isHS ? '颈线（右颈线点）' : '颈线',
         color: neck.color || '#f39c12',
       } : null,

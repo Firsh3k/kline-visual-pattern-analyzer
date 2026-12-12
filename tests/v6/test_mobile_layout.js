@@ -70,7 +70,7 @@ function annotate(title, err) {
         watchlist_store: { kind: 'postgres', ready: true, error: null } });
     }
     let m;
-    if ((m = api.match(/^\/analyze\/(\d{6})/))) return send(200, m[1] === '002594' ? DOCS.hs_002594 : DOCS.base_002436);
+    if ((m = api.match(/^\/analyze\/(\d{6})/))) return send(200, m[1] === '002594' ? DOCS.hs_002594 : (m[1] === '002959' ? DOCS.hs_002959 : DOCS.base_002436));
     if (api.endsWith('/supported-codes')) return send(200, { us: ['AAPL', 'NVDA', 'BRK.B'] });
     if (api.startsWith('/watchlist')) return send(200, { items: ['002436', 'AAPL', '600519'], tombstones: [], count: 3, rev: 3, storage: 'postgres' });
     return send(404, { message: 'stub' });
@@ -121,6 +121,42 @@ function annotate(title, err) {
           assert.ok(sw <= vw, `文档宽 ${sw} > 视口 ${vw}：${(await offenders(page)).join(' | ')}`);
         });
       }
+      await test('选中背离 → 放大 → 回到全图：仍保留背离选中与主导形态价位', async () => {
+        current = '背离放大回全图';
+        await page.goto(base + '?code=002959');
+        await page.waitForFunction(() => document.querySelector('#chart60, canvas') && /002959/.test(document.body.innerText), null, { timeout: 15000 });
+        await page.waitForTimeout(800);
+        const result = await page.evaluate(() => {
+          const ok = selectDivergence('bottom');
+          applySelection(true);
+          zoomToPattern('chartFull');
+          const zoomed = {
+            mode: CHART_SEL.mode,
+            lines: (chartFull.__ctx.markers.lines || []).length,
+            segs: (chartFull.__ctx.markers.segments || []).map(s => s.label),
+            body: document.body.innerText,
+          };
+          const btn = [...document.querySelectorAll('button')].find(b => (b.getAttribute('onclick') || '').includes("resetZoom('chartFull')"));
+          if (btn) btn.click();
+          return {
+            ok,
+            zoomed,
+            after: {
+              mode: CHART_SEL.mode,
+              lines: (chartFull.__ctx.markers.lines || []).length,
+              segs: (chartFull.__ctx.markers.segments || []).map(s => s.label),
+              body: document.body.innerText,
+            },
+          };
+        });
+        assert.ok(result.ok, '002959 应能选中底背离');
+        assert.strictEqual(result.zoomed.mode, 'divergence');
+        assert.strictEqual(result.after.mode, 'divergence', '回到全图后应保留背离选中状态');
+        assert.ok(result.zoomed.lines >= 2, `放大后背离视图应保留目标/止损，实际 ${result.zoomed.lines}`);
+        assert.deepStrictEqual(result.after.lines, result.zoomed.lines, '回到全图后目标/止损数量不应变化');
+        assert.deepStrictEqual(result.after.segs, result.zoomed.segs, '回到全图后颈线段不应丢失');
+        assert.ok(/颈线[^\n]*34\.76/.test(result.after.body), '回到全图后顶部应仍显示颈线 34.76');
+      });
       await test('自选股混合清单标签同时渲染 A 股与美股', async () => {
         current = '自选股标签';
         await page.evaluate(() => switchTab('watchlist'));

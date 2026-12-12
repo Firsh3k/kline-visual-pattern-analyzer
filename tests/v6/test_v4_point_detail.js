@@ -22,7 +22,7 @@ const { loadPage, recordingCanvas, ROOT } = require('./v4_page_harness');
 const EXPORTS = ['docToV4Data', 'renderAnalysis', 'pyToV4Match', 'buildChartMarkers', 'drawKline',
   'zoomToPattern', 'resetZoom', 'showPointDetail', 'renderPointList', 'attachChartClicks',
   'latestInstance', 'pickDominant', 'selectPattern', 'selectDivergence', 'buildDivergenceMarkers',
-  'buildPatternMarkers', 'coreIndicatorsFromDoc', 'resetZoom'];
+  'buildPatternMarkers', 'coreIndicatorsFromDoc', 'resetZoom', 'buildMatchesFromDoc'];
 
 const PY = process.env.PYTHON || 'python3';
 const DOCS = JSON.parse(execFileSync(PY, [path.join(ROOT, 'tests', 'v6', 'r67_make_docs.py')],
@@ -506,7 +506,12 @@ function matchOf(p, doc, pid) {
   // ---------- P2-d. 头肩底背离放大：颈线线段在视图外时保留右颈线点水平参考线 ----------
   await test('P2-d 头肩底背离放大：颈线线段不在视图时保留右颈线点水平参考线', async () => {
     const p = page();
-    const doc = DOCS.hs_002594;
+    const doc = JSON.parse(JSON.stringify(DOCS.hs_002594));
+    // 该 fixture 的顶部主导是平台形态；本用例只验证“背离背景固定取主导头肩底”的绘制，
+    // 因此显式把主导改成 hs_bottom，避免把平台形态的颈线带入。
+    doc.signals.dominant.overall = { pattern_id: 'hs_bottom', direction: 'bull', confirmed: true };
+    doc.signals.dominant.bull = 'hs_bottom';
+    doc.signals.dominant.structure.bull = { pattern_id: 'hs_bottom', direction: 'bull', confirmed: true };
     const data = p.x.docToV4Data(doc);
     const div = {
       topDivergence: 0, bottomDivergence: 45, detail: '底背离',
@@ -533,6 +538,99 @@ function matchOf(p, doc, pid) {
     p.x.resetZoom('chartFull');
     assert.ok(cf.calls.some(c => c.op === 'fillText' && /颈线/.test(String(c.args[0]))),
       '回到全图后仍应显示颈线数值');
+
+    // P2：320 / 390px 下标签必须完整落在画布内（参考线标签较长，不能靠固定 66px 外置）
+    for (const widthPx of [320, 390]) {
+      cf.getBoundingClientRect = () => ({ width: widthPx, height: 320, left: 0, top: 0 });
+      cf.calls.length = 0;
+      p.x.zoomToPattern('chartFull');
+      const labels = cf.calls.filter(c => c.op === 'fillText' && String(c.args[0]).includes('颈线（右颈线点）'));
+      assert.ok(labels.length, `${widthPx}px 应绘制右颈线点参考标签`);
+      labels.forEach(call => {
+        const text = String(call.args[0]);
+        const measured = cf.calls.filter(c => c.op === 'measureText' && c.args[0] === text).map(c => c.width).pop();
+        assert.ok(measured > 0, `${widthPx}px 标签「${text}」应有实测宽度`);
+        assert.ok(call.args[1] <= widthPx, `${widthPx}px 标签「${text}」右边界越出画布`);
+        assert.ok(call.args[1] - measured >= 0, `${widthPx}px 标签「${text}」左边界越出画布`);
+      });
+
+      cf.calls.length = 0;
+      p.x.resetZoom('chartFull');
+      const fullLabels = cf.calls.filter(c => c.op === 'fillText' && /颈线/.test(String(c.args[0])));
+      assert.ok(fullLabels.length, `${widthPx}px 回全图后应绘制颈线标签`);
+      fullLabels.forEach(call => {
+        const text = String(call.args[0]);
+        const measured = cf.calls.filter(c => c.op === 'measureText' && c.args[0] === text).map(c => c.width).pop();
+        assert.ok(measured > 0 && call.args[1] <= widthPx && call.args[1] - measured >= 0,
+          `${widthPx}px 回全图标签「${text}」越出画布`);
+      });
+    }
+  });
+
+  // ---------- P1. 已突破头肩底：参考线必须用 Core 右颈线点，而不是线段终点 ----------
+  await test('P1 002959 已突破头肩底：参考线使用右颈线点 34.76，不是线段终点 32.31', async () => {
+    const p = page();
+    const doc = DOCS.hs_002959;
+    const data = p.x.docToV4Data(doc);
+    const div = {
+      topDivergence: 0, bottomDivergence: 45, detail: '底背离',
+      topPoints: [],
+      bottomPoints: [
+        { idx: 244, price: data[244].low, dif: -0.80, macd: -0.60 },
+        { idx: 248, price: data[248].low * 0.97, dif: -0.50, macd: -0.40 },
+      ],
+    };
+    p.sandbox.detectMACDDivergence = () => div;
+    p.x.renderAnalysis({ name: doc.name, code: doc.code, data }, null, null, { doc });
+    for (const fn of p.timeouts.splice(0)) await fn();
+
+    const cf = p.sandbox.document.getElementById('chartFull');
+    assert.ok(p.x.selectDivergence('bottom'), '应能选中底背离');
+    const neck = Array.from(cf.__ctx.markers.segments).find(s => s.label === '颈线');
+    assert.ok(neck, '应保留头肩底颈线线段');
+    assert.strictEqual(neck.price2, 32.31, '线段终点按 Core 延伸到突破日为 32.31');
+    assert.strictEqual(cf.__ctx.markers.necklineRef.price, 34.76, '参考线必须用 Core 右颈线点 34.76，不能用线段终点');
+    // 直接画一个完全落在颈线段终点之后的区间，验证参考线实际显示 34.76。
+    cf.calls.length = 0;
+    p.x.drawKline(cf, data, null, 234, 250, false, cf.__ctx.markers);
+    assert.ok(cf.calls.some(c => c.op === 'fillText' && String(c.args[0]).includes('颈线（右颈线点） 34.76')),
+      '页面应显示右颈线点参考价 34.76');
+  });
+
+  // ---------- P2. 先点其它形态再点背离：背景仍取主导形态，不跟随上次点选 ----------
+  await test('P2 先点 M 顶再点底背离：颈线/目标/止损仍取主导 W 底', async () => {
+    const p = page();
+    const doc = DOCS.base_002436;
+    const data = p.x.docToV4Data(doc);
+    const div = {
+      topDivergence: 0, bottomDivergence: 45, detail: '底背离',
+      topPoints: [],
+      bottomPoints: [
+        { idx: 150, price: data[150].low, dif: -0.90, macd: -0.70 },
+        { idx: 225, price: data[225].low * 0.95, dif: -0.35, macd: -0.30 },
+      ],
+    };
+    p.sandbox.detectMACDDivergence = () => div;
+    p.x.renderAnalysis({ name: doc.name, code: doc.code, data }, null, null, { doc });
+    for (const fn of p.timeouts.splice(0)) await fn();
+
+    const cf = p.sandbox.document.getElementById('chartFull');
+    const built = p.x.buildMatchesFromDoc(doc);
+    const wNeck = built.matches.w_bottom.__py.neckline_price;
+    const mNeck = built.bearMatches.m_top.__py.neckline_price;
+    assert.notStrictEqual(wNeck, mNeck, '测试前提：W 底与 M 顶颈线不同');
+
+    p.x.selectPattern('m_top', 'bear');
+    assert.strictEqual(cf.__ctx.markers.necklineRef, null,
+      '形态视图不应有背离参考线');
+    assert.ok(cf.__ctx.markers.lines.some(l => l.label === '目标' && l.price === built.bearMatches.m_top.__py.target_price),
+      '先点 M 顶后应显示 M 顶目标线');
+
+    assert.ok(p.x.selectDivergence('bottom'), '应能选中底背离');
+    assert.strictEqual(cf.__ctx.markers.necklineRef.price, wNeck,
+      `背离背景应回到主导 W 底颈线 ${wNeck}，不能保留 M 顶颈线 ${mNeck}`);
+    assert.ok(cf.__ctx.markers.lines.some(l => l.label === '目标' && l.price === built.matches.w_bottom.__py.target_price),
+      '背离背景目标线应取主导 W 底');
   });
 
   // ---------- 标签宽度必须是有限正数（防止 NaN 造成假通过） ----------

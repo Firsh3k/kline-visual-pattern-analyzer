@@ -206,6 +206,10 @@ jobs:
       run: |
         node tests/v6/test_v4_unified_conclusion.js
 
+    - name: FIR-53 technical auxiliary mini charts (same bars / anchors / zoom / backtest / state / labels)
+      run: |
+        node tests/v6/test_v4_tech_charts.js
+
     - name: Guard - no local JS engine / attention / fallback in deployed V4 page
       run: |
         node tests/v6/test_v4_no_local_engine.js

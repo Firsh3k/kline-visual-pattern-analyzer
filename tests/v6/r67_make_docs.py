@@ -49,6 +49,11 @@ def _doc(code, rows, now=NOW):
     return _finish(A.analyze(code, rows, adjustment="qfq", provenance={"source": "fixture"}, now=now))
 
 
+def _doc_asof(code, rows, as_of, now=NOW):
+    """FIR-53：按指定分析截止日生成的冻结文档（回测 / 历史信号夹具）。"""
+    return _finish(A.analyze(code, rows, adjustment="qfq", provenance={"source": "fixture"}, as_of=as_of, now=now))
+
+
 def _with_w_bottom(base, evidence):
     doc = copy.deepcopy(base)
     i = doc["signals"]["latest"]["w_bottom"]["instance_index"]
@@ -63,13 +68,20 @@ def _with_w_bottom(base, evidence):
 
 
 def main():
-    base = _doc("002436", _rows(ROOT / "tests/v5/fixtures/002436_qfq_20261013.csv"))
-    hs = _doc("002594", _rows(ROOT / "data/002594.csv", yyyymmdd=True))
+    rows_002436 = _rows(ROOT / "tests/v5/fixtures/002436_qfq_20261013.csv")
+    rows_002594 = _rows(ROOT / "data/002594.csv", yyyymmdd=True)
+    base = _doc("002436", rows_002436)
+    hs = _doc("002594", rows_002594)
     hs_002959 = _doc("002959", _json_rows(ROOT / "tests/v5/fixtures/002959_hs_bottom_steep_neckline.json"), now=HS_002959_NOW)
     cases = {
         "base_002436": base,
         "hs_002594": hs,
         "hs_002959": hs_002959,
+        # FIR-53 技术辅助图验收夹具（真实行情 + 指定分析截止日，非合成信号）
+        "vol_002594_asof_20260824": _doc_asof("002594", rows_002594, "2026-08-24"),
+        "vol_002436_asof_20260715": _doc_asof("002436", rows_002436, "2026-07-15"),
+        "rsi_002594_asof_20260914": _doc_asof("002594", rows_002594, "2026-09-14"),
+        "bt_002436_asof_20260930": _doc_asof("002436", rows_002436, "2026-09-30"),
         # QA R67-1 复现：post_break，但缩量 + 已回到颈线内侧 2 日
         "w_post_break_unconfirmed": _with_w_bottom(base, {
             "volume_confirmed": False, "back_inside_neckline": True, "days_back_inside": 2,

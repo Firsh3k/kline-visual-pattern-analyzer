@@ -157,6 +157,115 @@ function annotate(title, err) {
         assert.deepStrictEqual(result.after.segs, result.zoomed.segs, '回到全图后颈线段不应丢失');
         assert.ok(/颈线[^\n]*34\.76/.test(result.after.body), '回到全图后顶部应仍显示颈线 34.76');
       });
+      await test('FIR-53 技术辅助四图（002436）：图形/标签在画布内且不溢出', async () => {
+        current = 'FIR-53 002436 四图';
+        await page.goto(base + '?code=002436');
+        // ?code= 会触发两次自动分析（DOMContentLoaded 800ms 与底部 300ms），等第二次渲染/绘图完成
+        await page.waitForFunction(() => (typeof _analysisRenderEpoch === 'undefined' || _analysisRenderEpoch >= 2) && ['Macd', 'Vol', 'Rsi', 'Boll'].every((s) => {
+          const c = document.getElementById('techChart' + s);
+          return c && c.__tech && c.__tech.W > 0;
+        }), null, { timeout: 20000 });
+        await page.waitForTimeout(200);
+        const res = await page.evaluate(() => {
+          const keys = ['Macd', 'Vol', 'Rsi', 'Boll'];
+          return {
+            vw: document.documentElement.clientWidth,
+            sw: document.documentElement.scrollWidth,
+            charts: keys.map((s) => {
+              const c = document.getElementById('techChart' + s);
+              const t = c.__tech;
+              const r = c.getBoundingClientRect();
+              const card = c.closest('[data-tech-card]');
+              const cr = card ? card.getBoundingClientRect() : null;
+              return {
+                s, W: t.W, H: t.H, rectW: r.width, rectH: r.height, right: r.right,
+                cardRight: cr ? cr.right : null,
+                labels: t.labels.map((l) => l.text),
+                bad: t.labels.filter((l) => l.x < 0 || l.y < 0 || l.x + l.w > t.W + 0.01 || l.y + l.h > t.H + 0.01).map((l) => l.text),
+              };
+            }),
+          };
+        });
+        assert.ok(res.sw <= res.vw, `002436 技术图导致横向滚动：${res.sw} > ${res.vw}`);
+        for (const c of res.charts) {
+          assert.ok(c.rectW > 200 && c.rectH > 100 && c.W > 200, `${c.s} 小图尺寸异常 rectW=${c.rectW} W=${c.W}`);
+          assert.deepStrictEqual(c.bad, [], `${c.s} 标签越界：${c.bad.join(' | ')}`);
+          assert.ok(c.cardRight == null || c.right <= c.cardRight + 1, `${c.s} canvas 超出卡片右边界`);
+        }
+        const byKey = Object.fromEntries(res.charts.map((c) => [c.s, c]));
+        assert.ok(byKey.Boll.labels.some((x) => x.includes('收窄')), `002436 BOLL 应标收窄：${byKey.Boll.labels.join(' | ')}`);
+        assert.ok(byKey.Rsi.labels.some((x) => x.includes('观察日')), `002436 RSI 应标观察日：${byKey.Rsi.labels.join(' | ')}`);
+      });
+      await test('FIR-53 技术辅助四图（002959）：点图放大、数据同批、返回原卡片', async () => {
+        current = 'FIR-53 002959 放大返回';
+        await page.goto(base + '?code=002959');
+        await page.waitForFunction(() => (typeof _analysisRenderEpoch === 'undefined' || _analysisRenderEpoch >= 2) && (() => {
+          const c = document.getElementById('techChartMacd');
+          return c && c.__tech && c.__tech.W > 0 && c.__tech.labels.some((l) => /底背/.test(l.text));
+        })(), null, { timeout: 20000 });
+        await page.waitForTimeout(200);
+        const before = await page.evaluate(() => {
+          const t = document.getElementById('techChartMacd').__tech;
+          return { startIdx: t.startIdx, endIdx: t.endIdx, labels: t.labels.map((l) => l.text) };
+        });
+        assert.ok(before.labels.some((x) => x.includes('底背1') && x.includes('11-13') && x.includes('32.35')), before.labels.join(' | '));
+        assert.ok(before.labels.some((x) => x.includes('底背2') && x.includes('11-23') && x.includes('31.61')), before.labels.join(' | '));
+        const loc = page.locator('#techChartMacd');
+        await loc.scrollIntoViewIfNeeded();
+        const box = await loc.boundingBox();
+        assert.ok(box && box.width > 200 && box.height > 100, `MACD 小图不可见/尺寸异常 ${JSON.stringify(box)}`);
+        if (w < 700) await loc.tap({ position: { x: box.width * 0.6, y: box.height * 0.5 } });
+        else await loc.click({ position: { x: box.width * 0.6, y: box.height * 0.5 } });
+        await page.waitForFunction(() => getComputedStyle(document.getElementById('techZoomOverlay')).display !== 'none', null, { timeout: 5000 });
+        const zoom = await page.evaluate(() => {
+          const o = document.getElementById('techZoomOverlay');
+          const c = document.getElementById('techZoomCanvas');
+          const m = document.getElementById('techChartMacd').__tech;
+          const t = c.__tech;
+          const r = c.getBoundingClientRect();
+          return {
+            vw: document.documentElement.clientWidth, sw: document.documentElement.scrollWidth,
+            overlayRight: o.getBoundingClientRect().right, overlayLeft: o.getBoundingClientRect().left,
+            zoomed: t.zoomed, W: t.W, H: t.H, rectW: r.width, rectH: r.height,
+            miniH: document.getElementById('techChartMacd').getBoundingClientRect().height,
+            miniModelH: document.getElementById('techChartMacd').__tech.H,
+            sameStart: t.startIdx === m.startIdx, sameEnd: t.endIdx === m.endIdx,
+            labels: t.labels.map((l) => l.text),
+            bad: t.labels.filter((l) => l.x < 0 || l.y < 0 || l.x + l.w > t.W + 0.01 || l.y + l.h > t.H + 0.01).map((l) => l.text),
+            title: document.getElementById('techZoomTitle').textContent,
+            sub: document.getElementById('techZoomSub').textContent,
+            readout: document.getElementById('techZoomReadout').textContent,
+            bodyOverflow: document.body.style.overflow,
+          };
+        });
+        assert.strictEqual(zoom.zoomed, true, '放大层应绘制为放大模式');
+        assert.ok(zoom.sameStart && zoom.sameEnd, '放大图必须与小图同一批 bar/同一日期轴');
+        assert.ok(zoom.H > 300 && zoom.rectW > 200, `放大图尺寸异常 W=${zoom.W} H=${zoom.H} rectW=${zoom.rectW}`);
+        assert.ok(zoom.H > zoom.miniModelH * 1.5 && zoom.rectH > zoom.miniH * 1.5, `放大图应明显大于卡片小图：zoomH=${zoom.rectH} miniH=${zoom.miniH}`);
+        assert.ok(zoom.title.includes('MACD') && zoom.sub.includes('2026-12-10'), `${zoom.title} / ${zoom.sub}`);
+        assert.deepStrictEqual(zoom.bad, [], `放大图标签越界：${zoom.bad.join(' | ')}`);
+        assert.ok(zoom.labels.some((x) => x.includes('背离低点1') && x.includes('32.35')), zoom.labels.join(' | '));
+        assert.ok(zoom.labels.some((x) => x.includes('背离低点2') && x.includes('31.61')), zoom.labels.join(' | '));
+        assert.ok(zoom.vw && zoom.overlayLeft >= -1 && zoom.overlayRight <= zoom.vw + 1, `放大层超出视口：${zoom.overlayLeft}~${zoom.overlayRight} vw=${zoom.vw}`);
+        assert.ok(zoom.sw <= zoom.vw, `放大层导致横向滚动：${zoom.sw} > ${zoom.vw}`);
+        assert.strictEqual(zoom.bodyOverflow, 'hidden', '放大时应锁定背景滚动');
+        assert.ok(/\d{4}-\d{2}-\d{2}/.test(zoom.readout), `放大层应默认显示点选日读数：${zoom.readout}`);
+        await page.click('#techZoomClose');
+        await page.waitForFunction(() => getComputedStyle(document.getElementById('techZoomOverlay')).display === 'none', null, { timeout: 5000 });
+        const back = await page.evaluate(() => {
+          const card = document.getElementById('techBoxMacd');
+          const c = document.getElementById('techChartMacd');
+          return {
+            cardVisible: !!card && card.getBoundingClientRect().height > 100,
+            canvasVisible: !!c && c.getBoundingClientRect().height > 100,
+            bodyOverflow: document.body.style.overflow,
+            zoomDisplay: getComputedStyle(document.getElementById('techZoomOverlay')).display,
+          };
+        });
+        assert.ok(back.cardVisible && back.canvasVisible, '关闭放大后应回到原卡片并显示小图');
+        assert.strictEqual(back.bodyOverflow, '', '关闭放大后应恢复页面滚动');
+        assert.strictEqual(back.zoomDisplay, 'none');
+      });
       await test('自选股混合清单标签同时渲染 A 股与美股', async () => {
         current = '自选股标签';
         await page.evaluate(() => switchTab('watchlist'));

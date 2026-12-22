@@ -295,9 +295,13 @@ function annotate(title, err) {
             await page.waitForFunction(() => {
               const r = document.getElementById('techChartRsi'), b = document.getElementById('techChartBoll');
               const sr = document.getElementById('techStatusRsi'), sb = document.getElementById('techStatusBoll');
-              return !!(r && r.__tech && r.__tech.W > 0 && b && b.__tech && b.__tech.W > 0
+              const ok = !!(r && r.__tech && r.__tech.W > 0 && b && b.__tech && b.__tech.W > 0
                 && sr && /RSI\/KDJ 指标序列缺失/.test(sr.textContent || '')
                 && sb && /布林带指标序列缺失/.test(sb.textContent || ''));
+              const epoch = (typeof _analysisRenderEpoch === 'undefined') ? 0 : _analysisRenderEpoch;
+              if (!ok) { window.__fir53Settled = null; return false; }
+              if (!window.__fir53Settled || window.__fir53Settled.epoch !== epoch) { window.__fir53Settled = { epoch, since: Date.now() }; return false; }
+              return Date.now() - window.__fir53Settled.since >= 900;
             }, null, { timeout: 30000, polling: 100 });
             const res = await page.evaluate(() => {
               const area = document.getElementById('resultArea');

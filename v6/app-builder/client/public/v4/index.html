@@ -118,9 +118,64 @@ canvas { width: 100%; display: block; }
   .analysis-card { padding: 12px; }
   .search-bar input { min-width: 0; }
 }
+
+/* FIR-53：技术辅助卡片内的紧凑日K/指标图、读数与页内放大层 */
+.tech-chart-box { margin-top: 10px; padding-top: 8px; border-top: 1px solid #1a2332; }
+.tech-chart-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; }
+.tech-chart-title { font-size: 10px; color: #8899aa; line-height: 1.5; }
+.tech-chart-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.tech-chip { font-size: 10px; padding: 2px 7px; border-radius: 10px; border: 1px solid #2a3441; background: #1a2332; color: #8899aa; cursor: pointer; line-height: 1.4; }
+.tech-chip.active { border-color: #f39c12; color: #f39c12; }
+.tech-zoom-btn { font-size: 10px; padding: 3px 8px; border-radius: 6px; border: 1px solid #2a3441; background: #1a2332; color: #c8d6e5; cursor: pointer; line-height: 1.4; }
+.tech-zoom-btn:hover { border-color: #4a5a6a; color: #fff; }
+.tech-canvas { width: 100%; display: block; cursor: crosshair; touch-action: pan-y; }
+.tech-legend { display: flex; gap: 8px; flex-wrap: wrap; font-size: 9px; color: #778899; margin-top: 3px; line-height: 1.4; }
+.tech-legend span { display: inline-flex; align-items: center; gap: 3px; }
+.tech-legend i { display: inline-block; width: 8px; height: 2px; border-radius: 1px; }
+.tech-readout { font-size: 10px; color: #aabbcc; min-height: 15px; line-height: 1.5; margin-top: 4px; font-variant-numeric: tabular-nums; word-break: break-word; }
+.tech-status { font-size: 10px; color: #8899aa; margin-top: 4px; line-height: 1.4; }
+.tech-status:empty { display: none; }
+#techZoomOverlay { position: fixed; inset: 0; z-index: 10000; display: none; background: rgba(5,8,12,0.84); padding: 16px; overflow-y: auto; }
+#techZoomOverlay.open { display: flex; align-items: flex-start; justify-content: center; }
+.tech-zoom-panel { width: min(1100px, 100%); margin: auto; background: #0f1419; border: 1px solid #2a3441; border-radius: 12px; padding: 14px; box-shadow: 0 10px 40px rgba(0,0,0,0.55); }
+.tech-zoom-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.tech-zoom-title { font-size: 14px; font-weight: 700; color: #f0f0f0; }
+.tech-zoom-sub { font-size: 10px; color: #8899aa; margin-top: 2px; line-height: 1.5; }
+.tech-zoom-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.tech-zoom-close { background: #e74c3c; color: #fff; border: none; border-radius: 6px; padding: 6px 12px; font-size: 12px; cursor: pointer; }
+.tech-zoom-panel .tech-canvas { cursor: crosshair; }
+.tech-zoom-panel .tech-readout { font-size: 11px; min-height: 18px; margin-top: 6px; }
+@media (max-width: 640px) {
+  #techZoomOverlay { padding: 8px; }
+  .tech-zoom-panel { padding: 10px; border-radius: 10px; }
+  .tech-zoom-close { padding: 8px 12px; }
+  .tech-chart-head { align-items: flex-start; }
+}
 </style>
 </head>
 <body>
+
+<!-- FIR-53 技术辅助图页内放大层（同一批 bar / 指标序列 / 日期轴，关闭后回到原卡片） -->
+<div id="techZoomOverlay" onclick="if(event.target===this)closeTechZoom()">
+  <div class="tech-zoom-panel" role="dialog" aria-modal="true" aria-labelledby="techZoomTitle">
+    <div class="tech-zoom-head">
+      <div>
+        <div class="tech-zoom-title" id="techZoomTitle">技术辅助图</div>
+        <div class="tech-zoom-sub" id="techZoomSub"></div>
+      </div>
+      <div class="tech-zoom-right">
+        <span class="tech-chart-actions" id="techZoomActions"></span>
+        <button type="button" class="tech-zoom-close" id="techZoomClose" onclick="closeTechZoom()">返回卡片</button>
+      </div>
+    </div>
+    <div id="techZoomBody">
+      <canvas id="techZoomCanvas" class="tech-canvas"></canvas>
+      <div class="tech-legend" id="techZoomLegend"></div>
+      <div class="tech-readout" id="techZoomReadout">悬停或轻触图中某日查看日期与数值</div>
+      <div class="tech-status" id="techZoomStatus"></div>
+    </div>
+  </div>
+</div>
 
 <div class="header">
   <h1>K线形态分析工具 <span>·</span> 上升找买点 + 下降找卖点</h1>
@@ -1289,7 +1344,7 @@ const PATTERN_KNOWLEDGE = {
 function detectMACDDivergence(data, ind) {
   const n = data.length;
   const last = n - 1;
-  const result = { topDivergence: 0, bottomDivergence: 0, topPoints: [], bottomPoints: [], detail: '' };
+  const result = { topDivergence: 0, bottomDivergence: 0, topPoints: [], bottomPoints: [], topMarks: [], bottomMarks: [], detail: '' };
   if (n < 60) return result;
 
   // 找最近的两个显著高点（间隔至少10天）
@@ -1313,26 +1368,40 @@ function detectMACDDivergence(data, ind) {
     }
   }
 
-  // 顶背离：后一个高点价格更高，但DIF或MACD更低
+  const isFin = v => typeof v === 'number' && Number.isFinite(v);
+  const pair = (a, b) => isFin(a) && isFin(b);
+  const difShift = (earlier, later) => {
+    if (!pair(earlier, later)) return 0;
+    if (Math.abs(earlier) > 1e-12) return (later - earlier) / Math.abs(earlier);
+    return later === earlier ? 0 : (later > earlier ? Infinity : -Infinity);
+  };
+
+  // 顶背离：后一个高点价格更高，但两端有效的DIF或MACD柱更低
   if (highPoints.length >= 2) {
     const h1 = highPoints[highPoints.length - 2];
     const h2 = highPoints[highPoints.length - 1];
-    if (h2.price > h1.price * 1.01 && (h2.dif < h1.dif || h2.macd < h1.macd)) {
-      const strength = Math.min(100, Math.round((h2.price - h1.price) / h1.price * 500 + (h1.dif - h2.dif) / Math.abs(h1.dif) * 30));
+    const difTop = pair(h1.dif, h2.dif) && h2.dif < h1.dif;
+    const macdTop = pair(h1.macd, h2.macd) && h2.macd < h1.macd;
+    if (h2.price > h1.price * 1.01 && (difTop || macdTop)) {
+      const strength = Math.min(100, Math.round((h2.price - h1.price) / h1.price * 500 + -difShift(h1.dif, h2.dif) * 30));
       result.topDivergence = Math.max(30, strength);
       result.topPoints = [h1, h2];
+      result.topMarks = [difTop ? 'dif' : null, macdTop ? 'macd' : null].filter(Boolean);
       result.detail = `顶背离：${h1.idx}高点${h1.price.toFixed(2)} → ${h2.idx}高点${h2.price.toFixed(2)}，价格新高但MACD未新高`;
     }
   }
 
-  // 底背离：后一个低点价格更低，但DIF或MACD更高
+  // 底背离：后一个低点价格更低，但两端有效的DIF或MACD柱更高
   if (lowPoints.length >= 2) {
     const l1 = lowPoints[lowPoints.length - 2];
     const l2 = lowPoints[lowPoints.length - 1];
-    if (l2.price < l1.price * 0.99 && (l2.dif > l1.dif || l2.macd > l1.macd)) {
-      const strength = Math.min(100, Math.round((l1.price - l2.price) / l1.price * 500 + (l2.dif - l1.dif) / Math.abs(l1.dif) * 30));
+    const difBottom = pair(l1.dif, l2.dif) && l2.dif > l1.dif;
+    const macdBottom = pair(l1.macd, l2.macd) && l2.macd > l1.macd;
+    if (l2.price < l1.price * 0.99 && (difBottom || macdBottom)) {
+      const strength = Math.min(100, Math.round((l1.price - l2.price) / l1.price * 500 + difShift(l1.dif, l2.dif) * 30));
       result.bottomDivergence = Math.max(30, strength);
       result.bottomPoints = [l1, l2];
+      result.bottomMarks = [difBottom ? 'dif' : null, macdBottom ? 'macd' : null].filter(Boolean);
       result.detail = result.detail || `底背离：${l1.idx}低点${l1.price.toFixed(2)} → ${l2.idx}低点${l2.price.toFixed(2)}，价格新低但MACD未新低`;
     }
   }
@@ -1344,20 +1413,38 @@ function detectMACDDivergence(data, ind) {
 function detectVolumeDivergence(data, ind) {
   const n = data.length;
   const last = n - 1;
-  const result = { topVolumeDivergence: 0, bottomVolumeDivergence: 0, volumeStagnation: 0, shrinkStop: 0, detail: '' };
+  const result = {
+    topVolumeDivergence: 0, bottomVolumeDivergence: 0, volumeStagnation: 0, shrinkStop: 0, detail: '',
+    // FIR-53：判定实际用到的观察日 / 比较区间 / 近20日高低点索引，供技术辅助图表标注（不改变分值与判定）
+    observeIdx: null, compareIdx: null, high20Idx: null, low20Idx: null,
+    v5StartIdx: null, v20StartIdx: null, recentHigh: null, recentLow: null, priceChange5: null
+  };
   if (n < 30) return result;
+
+  result.observeIdx = last;
+  result.compareIdx = n - 6;
+  result.v5StartIdx = n - 5;
+  result.v20StartIdx = n - 20;
 
   const curPrice = data[last].close;
   const curVol = data[last].volume;
   const v5 = ind.vma5[last] || 0;
   const v20 = ind.vma20[last] || 0;
 
-  // 近20天最高价和最低价
-  const recent20 = data.slice(n - 20);
-  const high20 = Math.max(...recent20.map(d => d.high));
-  const low20 = Math.min(...recent20.map(d => d.low));
+  // 近20天最高价和最低价（保留首次出现的索引，数值口径与原 Math.max/Math.min 一致）
+  let high20 = -Infinity, low20 = Infinity, high20Idx = n - 20, low20Idx = n - 20;
+  for (let i = n - 20; i < n; i++) {
+    if (data[i].high > high20) { high20 = data[i].high; high20Idx = i; }
+    if (data[i].low < low20) { low20 = data[i].low; low20Idx = i; }
+  }
+  result.high20Idx = high20Idx;
+  result.low20Idx = low20Idx;
+  result.recentHigh = high20;
+  result.recentLow = low20;
   const isNearHigh = curPrice > high20 * 0.97;
   const isNearLow = curPrice < low20 * 1.03;
+  const priceChange5 = (data[last].close - data[n - 6].close) / data[n - 6].close;
+  result.priceChange5 = priceChange5;
 
   // 顶部量价背离：价格在高位，但5日均量持续低于20日均量
   if (isNearHigh && v5 < v20 * 0.9) {
@@ -1373,17 +1460,15 @@ function detectVolumeDivergence(data, ind) {
 
   // 放量滞涨：高位放量但价格不涨
   if (isNearHigh && v5 > v20 * 1.3) {
-    const priceChange = (data[last].close - data[n-6].close) / data[n-6].close;
-    if (priceChange < 0.02) {
+    if (priceChange5 < 0.02) {
       result.volumeStagnation = 60;
-      result.detail = result.detail || `放量滞涨：高位放量（5日均量为20日的${(v5/v20*100).toFixed(0)}%）但近5日涨幅仅${(priceChange*100).toFixed(1)}%，主力可能出货`;
+      result.detail = result.detail || `放量滞涨：高位放量（5日均量为20日的${(v5/v20*100).toFixed(0)}%）但近5日涨幅仅${(priceChange5*100).toFixed(1)}%，主力可能出货`;
     }
   }
 
   // 缩量止跌：低位缩量价格不再下跌
   if (isNearLow && v5 < v20 * 0.8) {
-    const priceChange = (data[last].close - data[n-6].close) / data[n-6].close;
-    if (priceChange > -0.02) {
+    if (priceChange5 > -0.02) {
       result.shrinkStop = 55;
       result.detail = result.detail || `缩量止跌：低位缩量（5日均量为20日的${(v5/v20*100).toFixed(0)}%）且近5日不再下跌，可能见底`;
     }
@@ -1702,22 +1787,43 @@ function detectRSIKDJ(data, ind) {
       kdjGolden: false, kdjDeath: false, rsiOverbought: false, rsiOversold: false,
       bottomSignal: false, topSignal: false, signal: '数据不足（需14日）', score: 0,
       detail: 'K线数据不足14个交易日，RSI/KDJ指标无法计算',
-      insufficient: true
+      insufficient: true, missing: false,
+      observeIdx: null, prevIdx: null, prevRsi: null,
+      rsiCross: null, rsiEvent: null, kdjCross: null
     };
   }
-  const rsi = ind.rsi[last];
-  const k = ind.kdj_k[last], d = ind.kdj_d[last], j = ind.kdj_j[last];
-  const prevK = ind.kdj_k[last-1] || k, prevD = ind.kdj_d[last-1] || d;
+  const isFin = v => typeof v === 'number' && Number.isFinite(v);
+  const rsiSeries = ind && Array.isArray(ind.rsi) ? ind.rsi : [];
+  const kSeries = ind && Array.isArray(ind.kdj_k) ? ind.kdj_k : [];
+  const dSeries = ind && Array.isArray(ind.kdj_d) ? ind.kdj_d : [];
+  const jSeries = ind && Array.isArray(ind.kdj_j) ? ind.kdj_j : [];
+  const rsi = rsiSeries[last];
+  const k = kSeries[last], d = dSeries[last], j = jSeries[last];
+  if (![rsi, k, d, j].every(isFin)) {
+    return {
+      rsi: '—', k: '—', d: '—', j: '—',
+      kdjGolden: false, kdjDeath: false, rsiOverbought: false, rsiOversold: false,
+      bottomSignal: false, topSignal: false, signal: '指标缺失（观察）', score: 0,
+      detail: 'RSI/KDJ 指标序列缺失（末根缺值），仅显示日K线',
+      insufficient: false, missing: true,
+      observeIdx: last, prevIdx: null, prevRsi: null,
+      rsiCross: null, rsiEvent: null, kdjCross: null
+    };
+  }
+  const prevRsi = isFin(rsiSeries[last-1]) ? rsiSeries[last-1] : null;
+  const prevK = isFin(kSeries[last-1]) ? kSeries[last-1] : null;
+  const prevD = isFin(dSeries[last-1]) ? dSeries[last-1] : null;
   
-  // KDJ金叉/死叉
-  const kdjGolden = prevK <= prevD && k > d;
-  const kdjDeath = prevK >= prevD && k < d;
+  // KDJ金叉/死叉：前后两日的 K、D 都必须有效，缺值不推断交叉
+  const hasPrevKD = prevK != null && prevD != null;
+  const kdjGolden = hasPrevKD && prevK <= prevD && k > d;
+  const kdjDeath = hasPrevKD && prevK >= prevD && k < d;
   
   // RSI超买超卖
   const rsiOverbought = rsi > 70;
   const rsiOversold = rsi < 30;
-  const rsiUpFromOversold = ind.rsi[last-1] < 30 && rsi >= 30;
-  const rsiDownFromOverbought = ind.rsi[last-1] > 70 && rsi <= 70;
+  const rsiUpFromOversold = prevRsi != null && prevRsi < 30 && rsi >= 30;
+  const rsiDownFromOverbought = prevRsi != null && prevRsi > 70 && rsi <= 70;
   
   // 辅助指标只描述当下状态，不输出买卖指令，也不改变主导形态。
   const bottomSignal = (rsiOversold || rsiUpFromOversold) && (kdjGolden || k < 30);
@@ -1733,7 +1839,13 @@ function detectRSIKDJ(data, ind) {
     rsi: rsi.toFixed(1), k: k.toFixed(1), d: d.toFixed(1), j: j.toFixed(1),
     kdjGolden, kdjDeath, rsiOverbought, rsiOversold,
     bottomSignal, topSignal, signal, score: 0,
-    detail: `RSI=${rsi.toFixed(1)} K=${k.toFixed(1)} D=${d.toFixed(1)}${kdjGolden?' KDJ金叉':''}${kdjDeath?' KDJ死叉':''}${rsiOverbought?' RSI超买':''}${rsiOversold?' RSI超卖':''}`
+    detail: `RSI=${rsi.toFixed(1)} K=${k.toFixed(1)} D=${d.toFixed(1)}${kdjGolden?' KDJ金叉':''}${kdjDeath?' KDJ死叉':''}${rsiOverbought?' RSI超买':''}${rsiOversold?' RSI超卖':''}`,
+    // FIR-53：判定使用的观察日、前一日及事件类型，供技术辅助图表标注（不改变结论/分值）
+    missing: false,
+    observeIdx: last, prevIdx: last - 1, prevRsi,
+    rsiCross: rsiUpFromOversold ? 'up30' : (rsiDownFromOverbought ? 'down70' : null),
+    rsiEvent: rsiOversold ? 'oversold' : (rsiOverbought ? 'overbought' : (rsiUpFromOversold ? 'upFromOversold' : (rsiDownFromOverbought ? 'downFromOverbought' : null))),
+    kdjCross: kdjGolden ? 'golden' : (kdjDeath ? 'death' : null)
   };
 }
 
@@ -1746,18 +1858,45 @@ function detectBollinger(data, ind) {
       up: '--', low: '--', mid: '--', width: '--', widthPercentile: '--', isSqueeze: false,
       score: 0, signal: '数据不足（需20日）',
       detail: 'K线数据不足20个交易日，布林带指标无法计算',
-      insufficient: true
+      insufficient: true, missing: false,
+      observeIdx: null, lookbackStart: null, widthThreshold: null, squeezeZone: null
     };
   }
+  const isFin = v => typeof v === 'number' && Number.isFinite(v);
   const curPrice = data[last].close;
-  const up = ind.boll_up[last], low = ind.boll_low[last], mid = ind.boll_mid[last];
-  const width = ind.boll_width[last];
-  
+  const up = ind && Array.isArray(ind.boll_up) ? ind.boll_up[last] : null;
+  const low = ind && Array.isArray(ind.boll_low) ? ind.boll_low[last] : null;
+  const mid = ind && Array.isArray(ind.boll_mid) ? ind.boll_mid[last] : null;
+  const width = ind && Array.isArray(ind.boll_width) ? ind.boll_width[last] : null;
+  if (![up, low, mid, width].every(isFin)) {
+    return {
+      up: '—', low: '—', mid: '—', width: '—', widthPercentile: '—', isSqueeze: false,
+      breakUp: false, breakDown: false, squeezeBreakUp: false, squeezeBreakDown: false,
+      score: 0, signal: '指标缺失（观察）',
+      detail: '布林带指标序列缺失（末根缺值），仅显示日K线',
+      insufficient: false, missing: true,
+      observeIdx: last, lookbackStart: null, widthThreshold: null, squeezeZone: null
+    };
+  }
   // 计算6个月内布林带宽度百分位
-  const widths = ind.boll_width.slice(Math.max(0, n-120));
+  const lookbackStart = Math.max(0, n-120);
+  const widths = ind.boll_width.slice(lookbackStart).filter(isFin);
   const sortedWidths = [...widths].sort((a,b) => a-b);
   const widthPercentile = sortedWidths.findIndex(w => w >= width) / sortedWidths.length * 100;
   const isSqueeze = widthPercentile < 25; // 收口：宽度在历史25%分位以下
+  // FIR-53：收口区段沿用结论的严格 <25% 分位判定（等于临界分位不算），回溯连续交易日
+  let widthThreshold = null, squeezeZone = null;
+  if (isSqueeze) {
+    widthThreshold = sortedWidths[Math.min(sortedWidths.length - 1, Math.floor(sortedWidths.length * 0.25))];
+    const pctOf = w => sortedWidths.findIndex(x => x >= w) / sortedWidths.length * 100;
+    let s = last;
+    while (s > lookbackStart) {
+      const pw = ind.boll_width[s - 1];
+      if (!isFin(pw) || !(pctOf(pw) < 25)) break;
+      s--;
+    }
+    squeezeZone = { startIdx: s, endIdx: last };
+  }
   
   // 突破上轨/下轨
   const breakUp = curPrice > up;
@@ -1782,7 +1921,10 @@ function detectBollinger(data, ind) {
     width: width.toFixed(2), widthPercentile: widthPercentile.toFixed(0),
     isSqueeze, breakUp, breakDown, squeezeBreakUp, squeezeBreakDown,
     signal, score,
-    detail: `上轨${up.toFixed(2)} 中轨${mid.toFixed(2)} 下轨${low.toFixed(2)} 带宽${width.toFixed(2)}%（历史${widthPercentile.toFixed(0)}%分位）${isSqueeze?' 收口':''}`
+    detail: `上轨${up.toFixed(2)} 中轨${mid.toFixed(2)} 下轨${low.toFixed(2)} 带宽${width.toFixed(2)}%（历史${widthPercentile.toFixed(0)}%分位）${isSqueeze?' 收口':''}`,
+    // FIR-53：观察日、120日分位窗口、收口区段与分位阈值，供技术辅助图表标注
+    missing: false,
+    observeIdx: last, lookbackStart, widthThreshold, squeezeZone
   };
 }
 
@@ -2365,7 +2507,7 @@ async function doAnalyze() {
     }
 
     if (mySeq !== _analyzeSeq) return; // 渲染前最后一道闸：大盘请求期间也可能已切换
-    renderAnalysis(result, marketEnv, backtestInfo, { doc, isUS });
+    renderAnalysis(result, marketEnv, backtestInfo, { doc, isUS }, { backtestDate: (isBacktest && backtestDate) ? doc.as_of : null });
   } catch (e) {
     if (mySeq !== _analyzeSeq) return; // 旧请求的异常不得覆盖当前页面
     area.innerHTML = `<div class="error-msg">数据获取失败：${e.message}。请检查代码是否正确，或稍后重试。</div>`;
@@ -2418,8 +2560,1067 @@ function handleCSV(e) {
   reader.readAsText(file);
 }
 
+// ===== FIR-53：技术辅助卡片内的紧凑日K/指标图（复用 doc.bars、Core 指标序列与现有判定） =====
+// 只读现有 data / ind / 四项检测结果；不发额外行情请求；小图与放大图使用同一批 bar 与同一分析截止日。
+const TECH_CHART_KEYS = ['macd', 'vol', 'rsi', 'boll'];
+const TECH_DEFS = {
+  macd: { suffix: 'Macd', label: 'MACD 背离', chart: '日K + MACD(12,26,9)' },
+  vol: { suffix: 'Vol', label: '量价背离', chart: '日K + 成交量/VMA5/VMA20' },
+  rsi: { suffix: 'Rsi', label: 'RSI + KDJ', chart: '日K + RSI(14) + KDJ(9,3,3)' },
+  boll: { suffix: 'Boll', label: '布林带', chart: '日K + BOLL(20,2)' }
+};
+let TECH_CTX = null;
+let TECH_VIEW = { macdSide: null, hover: {}, zoomKey: null, lastTriggerKey: null };
+let _analysisRenderEpoch = 0;
+
+function techChartShell(key) {
+  const d = TECH_DEFS[key];
+  return `
+    <div class="tech-chart-box" data-tech-card="${key}" id="techBox${d.suffix}">
+      <div class="tech-chart-head">
+        <span class="tech-chart-title" id="techTitle${d.suffix}">${d.chart}</span>
+        <span class="tech-chart-actions" id="techActions${d.suffix}"><button type="button" class="tech-zoom-btn" onclick="openTechZoom('${key}')">放大</button></span>
+      </div>
+      <canvas id="techChart${d.suffix}" class="tech-canvas" aria-label="${d.label}日K和指标图"></canvas>
+      <div class="tech-legend" id="techLegend${d.suffix}"></div>
+      <div class="tech-readout" id="techReadout${d.suffix}">悬停或轻触图中某日查看日期与数值</div>
+      <div class="tech-status" id="techStatus${d.suffix}"></div>
+    </div>`;
+}
+
+function _techIsNum(v) { return typeof v === 'number' && Number.isFinite(v); }
+function _techFmt(v, digits) { return _techIsNum(v) ? v.toFixed(digits) : '—'; }
+function _techVolStr(v) {
+  if (!_techIsNum(v)) return '—';
+  return Math.abs(v - Math.round(v)) < 1e-6 ? String(Math.round(v)) : v.toFixed(2);
+}
+function _techHasValid(arr, startIdx, endIdx) {
+  if (!Array.isArray(arr)) return false;
+  const s = Math.max(0, startIdx | 0), e = Math.min(arr.length, endIdx | 0);
+  for (let i = s; i < e; i++) if (_techIsNum(arr[i])) return true;
+  return false;
+}
+function _techArgExtreme(data, startIdx, endIdx, field, findMax) {
+  let best = null, bi = null;
+  for (let i = startIdx; i < endIdx; i++) {
+    const v = data[i] && data[i][field];
+    if (!_techIsNum(v)) continue;
+    if (best === null || (findMax ? v > best : v < best)) { best = v; bi = i; }
+  }
+  return bi;
+}
+
+// 默认最近 60 根有效日K；若当前卡片结论用到更早的锚点/区间，向前扩展并覆盖全部关键点。
+function techWindowRange(n, requiredIdxs) {
+  const defaultStart = Math.max(0, n - 60);
+  const valid = (requiredIdxs || []).filter(i => Number.isInteger(i) && i >= 0 && i < n);
+  let startIdx = defaultStart;
+  if (valid.length) {
+    const minReq = Math.min.apply(null, valid);
+    if (minReq < defaultStart) startIdx = Math.max(0, minReq - 2);
+  }
+  return {
+    startIdx, endIdx: n, defaultStart,
+    expanded: startIdx < defaultStart,
+    requiredMin: valid.length ? Math.min.apply(null, valid) : null
+  };
+}
+
+function buildTechMacdSpec(ctx) {
+  const { data, ind, macdDiv } = ctx;
+  const n = data.length;
+  const dm = macdDiv ? buildDivergenceMarkers(macdDiv, data) : { points: [], segments: [], groups: { top: { points: [] }, bottom: { points: [] } } };
+  const g = dm.groups || { top: { points: [] }, bottom: { points: [] } };
+  const topPts = (g.top && g.top.points) || [];
+  const bottomPts = (g.bottom && g.bottom.points) || [];
+  const hasTop = topPts.length >= 2, hasBottom = bottomPts.length >= 2;
+  let side = TECH_VIEW.macdSide;
+  if (!((side === 'top' && hasTop) || (side === 'bottom' && hasBottom))) side = hasTop ? 'top' : (hasBottom ? 'bottom' : null);
+  TECH_VIEW.macdSide = side;
+  const points = side === 'top' ? topPts : (side === 'bottom' ? bottomPts : []);
+  const req = [];
+  if (hasTop) topPts.forEach(p => req.push(p.idx));
+  if (hasBottom) bottomPts.forEach(p => req.push(p.idx));
+  const range = techWindowRange(n, req);
+  const missing = !_techHasValid(ind.dif, range.startIdx, range.endIdx)
+    || !_techHasValid(ind.dea, range.startIdx, range.endIdx)
+    || !_techHasValid(ind.macd, range.startIdx, range.endIdx);
+  return {
+    key: 'macd', suffix: 'Macd', chart: TECH_DEFS.macd.chart,
+    data, ind, n, startIdx: range.startIdx, endIdx: range.endIdx, defaultStart: range.defaultStart,
+    expanded: range.expanded, lastDate: n ? data[n - 1].date : '', isBacktest: !!ctx.backtestDate,
+    hasTop, hasBottom, side, points, div: dm,
+    missing, status: missing ? 'MACD 指标序列缺失，仅显示日K线。' : '',
+    focusIdx: points.length ? points[points.length - 1].idx : (n ? n - 1 : null)
+  };
+}
+
+function buildTechVolSpec(ctx) {
+  const { data, ind, volDiv } = ctx;
+  const n = data.length, last = n - 1;
+  const vd = volDiv || {};
+  const hiIdx = Number.isInteger(vd.high20Idx) ? vd.high20Idx : _techArgExtreme(data, Math.max(0, n - 20), n, 'high', true);
+  const loIdx = Number.isInteger(vd.low20Idx) ? vd.low20Idx : _techArgExtreme(data, Math.max(0, n - 20), n, 'low', false);
+  const compIdx = Number.isInteger(vd.compareIdx) ? vd.compareIdx : (n >= 6 ? n - 6 : null);
+  const signals = [];
+  if (vd.topVolumeDivergence > 0) signals.push({ kind: 'topVolume', label: '顶部量价背离', idx: hiIdx, color: '#2ecc71' });
+  if (vd.bottomVolumeDivergence > 0) signals.push({ kind: 'bottomVolume', label: '底部量价背离', idx: loIdx, color: '#e74c3c' });
+  if (vd.volumeStagnation > 0) signals.push({ kind: 'stagnation', label: '放量滞涨', startIdx: compIdx, endIdx: last, color: '#f39c12' });
+  if (vd.shrinkStop > 0) signals.push({ kind: 'shrinkStop', label: '缩量止跌', startIdx: compIdx, endIdx: last, color: '#f39c12' });
+  const req = [];
+  signals.forEach(s => { if (s.idx != null) req.push(s.idx); if (s.startIdx != null) req.push(s.startIdx); });
+  const range = techWindowRange(n, req);
+  const missVma = !_techHasValid(ind.vma5, range.startIdx, range.endIdx) || !_techHasValid(ind.vma20, range.startIdx, range.endIdx);
+  let status = '';
+  if (!n) status = '暂无K线数据。';
+  else if (missVma) status = '5日/20日均量数据缺失，均量线缺值处留空。';
+  return {
+    key: 'vol', suffix: 'Vol', chart: TECH_DEFS.vol.chart,
+    data, ind, n, startIdx: range.startIdx, endIdx: range.endIdx, defaultStart: range.defaultStart,
+    expanded: range.expanded, lastDate: n ? data[last].date : '', isBacktest: !!ctx.backtestDate,
+    signals, observeIdx: last, compareIdx: compIdx, high20Idx: hiIdx, low20Idx: loIdx,
+    priceChange5: _techIsNum(vd.priceChange5) ? vd.priceChange5 : null,
+    missVma, status, focusIdx: last
+  };
+}
+
+function buildTechRsiSpec(ctx) {
+  const { data, ind, rsiKdj } = ctx;
+  const n = data.length, last = n - 1;
+  const rk = rsiKdj || {};
+  const insufficient = !!rk.insufficient || n < 14;
+  const range = techWindowRange(n, insufficient ? [] : [last, last - 1]);
+  const missingRsi = !_techHasValid(ind.rsi, range.startIdx, range.endIdx) || (n > 0 && !_techIsNum(ind.rsi && ind.rsi[last]));
+  const missingKdj = !_techHasValid(ind.kdj_k, range.startIdx, range.endIdx)
+    || !_techHasValid(ind.kdj_d, range.startIdx, range.endIdx)
+    || !_techHasValid(ind.kdj_j, range.startIdx, range.endIdx)
+    || (n > 0 && (!_techIsNum(ind.kdj_k && ind.kdj_k[last]) || !_techIsNum(ind.kdj_d && ind.kdj_d[last]) || !_techIsNum(ind.kdj_j && ind.kdj_j[last])));
+  const missing = !insufficient && (missingRsi || missingKdj || !!rk.missing);
+  let status = '';
+  if (!n) status = '暂无K线数据。';
+  else if (insufficient) status = '历史不足 14 根，RSI/KDJ 指标无法计算。';
+  else if (missing) status = 'RSI/KDJ 指标序列缺失（末根缺值），仅显示日K线。';
+  return {
+    key: 'rsi', suffix: 'Rsi', chart: TECH_DEFS.rsi.chart,
+    data, ind, n, startIdx: range.startIdx, endIdx: range.endIdx, defaultStart: range.defaultStart,
+    expanded: range.expanded, lastDate: n ? data[last].date : '', isBacktest: !!ctx.backtestDate,
+    rk, insufficient, missingRsi, missingKdj, missing,
+    observeIdx: last, prevIdx: last - 1, status, focusIdx: last
+  };
+}
+
+function buildTechBollSpec(ctx) {
+  const { data, ind, bollinger } = ctx;
+  const n = data.length, last = n - 1;
+  const bl = bollinger || {};
+  const insufficient = !!bl.insufficient || n < 20;
+  const rawZone = bl.squeezeZone && Number.isInteger(bl.squeezeZone.startIdx) ? bl.squeezeZone : null;
+  const req = insufficient ? [] : [last];
+  if (rawZone) req.push(rawZone.startIdx);
+  const range = techWindowRange(n, req);
+  const lastSeriesOk = ['boll_up', 'boll_mid', 'boll_low', 'boll_width'].every(k => _techIsNum(ind[k] && ind[k][last]));
+  const missing = !insufficient && (!!bl.missing || !lastSeriesOk
+    || !_techHasValid(ind.boll_up, range.startIdx, range.endIdx)
+    || !_techHasValid(ind.boll_mid, range.startIdx, range.endIdx)
+    || !_techHasValid(ind.boll_low, range.startIdx, range.endIdx));
+  let status = '';
+  if (!n) status = '暂无K线数据。';
+  else if (insufficient) status = '历史不足 20 根，布林带指标无法计算。';
+  else if (missing) status = '布林带指标序列缺失（末根缺值），仅显示日K线。';
+  return {
+    key: 'boll', suffix: 'Boll', chart: TECH_DEFS.boll.chart,
+    data, ind, n, startIdx: range.startIdx, endIdx: range.endIdx, defaultStart: range.defaultStart,
+    expanded: range.expanded, lastDate: n ? data[last].date : '', isBacktest: !!ctx.backtestDate,
+    bl, insufficient, missing,
+    squeezeZone: (!insufficient && !missing && rawZone) ? { startIdx: Math.max(range.startIdx, rawZone.startIdx), endIdx: last } : null,
+    observeIdx: last, status, focusIdx: last
+  };
+}
+
+function buildTechSpecs(ctx) {
+  return { macd: buildTechMacdSpec(ctx), vol: buildTechVolSpec(ctx), rsi: buildTechRsiSpec(ctx), boll: buildTechBollSpec(ctx) };
+}
+
+function techReadout(key, idx) {
+  const ctx = TECH_CTX;
+  if (!ctx || !Array.isArray(ctx.data)) return '';
+  const d = ctx.data[idx];
+  if (!d) return '';
+  const ind = ctx.ind || {};
+  const base = `${d.date} 开${Number(d.open).toFixed(2)} 高${Number(d.high).toFixed(2)} 低${Number(d.low).toFixed(2)} 收${Number(d.close).toFixed(2)} 量${_techVolStr(d.volume)}`;
+  if (key === 'macd') return `${base} ｜ DIF ${_techFmt(ind.dif && ind.dif[idx], 4)} DEA ${_techFmt(ind.dea && ind.dea[idx], 4)} MACD柱 ${_techFmt(ind.macd && ind.macd[idx], 4)}`;
+  if (key === 'vol') return `${base} ｜ VMA5 ${_techFmt(ind.vma5 && ind.vma5[idx], 2)} VMA20 ${_techFmt(ind.vma20 && ind.vma20[idx], 2)}`;
+  if (key === 'rsi') return `${base} ｜ RSI14 ${_techFmt(ind.rsi && ind.rsi[idx], 2)} K ${_techFmt(ind.kdj_k && ind.kdj_k[idx], 2)} D ${_techFmt(ind.kdj_d && ind.kdj_d[idx], 2)} J ${_techFmt(ind.kdj_j && ind.kdj_j[idx], 2)}`;
+  if (key === 'boll') return `${base} ｜ 上轨 ${_techFmt(ind.boll_up && ind.boll_up[idx], 2)} 中轨 ${_techFmt(ind.boll_mid && ind.boll_mid[idx], 2)} 下轨 ${_techFmt(ind.boll_low && ind.boll_low[idx], 2)} 带宽 ${_techFmt(ind.boll_width && ind.boll_width[idx], 2)}%`;
+  return base;
+}
+
+function _techLegendHtml(key) {
+  const item = (c, t) => `<span><i style="background:${c}"></i>${t}</span>`;
+  if (key === 'macd') return item('#f1c40f', 'DIF') + item('#3498db', 'DEA') + item('#e74c3c', 'MACD柱(正)') + item('#2ecc71', 'MACD柱(负)');
+  if (key === 'vol') return item('#f39c12', 'VMA5') + item('#9b59b6', 'VMA20') + item('#8899aa', '成交量');
+  if (key === 'rsi') return item('#f39c12', 'RSI(14)') + item('#e74c3c', 'RSI 30') + item('#2ecc71', 'RSI 70') + item('#f1c40f', 'K') + item('#3498db', 'D') + item('#9b59b6', 'J');
+  if (key === 'boll') return item('#2ecc71', '上轨') + item('#f39c12', '中轨') + item('#e74c3c', '下轨') + item('#9b59b6', '收窄区段');
+  return '';
+}
+
+// ---------- 画布基础工具 ----------
+function _techInitCanvas(canvas, hOrFn) {
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { width: 600, left: 0, top: 0 };
+  const W = Math.max(220, Math.round((rect && rect.width) || 600));
+  const H = typeof hOrFn === 'function' ? hOrFn(W) : hOrFn;
+  canvas.width = Math.round(W * dpr);
+  canvas.height = Math.round(H * dpr);
+  if (canvas.style) { canvas.style.width = '100%'; canvas.style.height = H + 'px'; }
+  const ctx = canvas.getContext('2d');
+  if (typeof ctx.setTransform === 'function') ctx.setTransform(dpr, 0, 0, dpr, 0, 0); else if (typeof ctx.scale === 'function') ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#0f1419';
+  ctx.fillRect(0, 0, W, H);
+  return { ctx, W, H, dpr };
+}
+
+function _techGfx(canvas, hOrFn) {
+  const init = _techInitCanvas(canvas, hOrFn);
+  const W = init.W;
+  const padL = W < 300 ? 32 : (W < 380 ? 36 : 44);
+  const padR = 8, padT = 6, padB = 16;
+  return Object.assign(init, { padL, padR, padT, padB, plotW: W - padL - padR, labels: [], markerBoxes: [] });
+}
+
+function _techOverlap(a, b) {
+  return a.x < b.x + b.w - 0.5 && a.x + a.w > b.x + 0.5 && a.y < b.y + b.h - 0.5 && a.y + a.h > b.y + 0.5;
+}
+
+function _techPlaceLabel(R, text, x, y, color, opt) {
+  opt = opt || {};
+  const ctx = R.ctx;
+  const fs = opt.fontSize || (R.zoomed ? 11 : 9);
+  ctx.font = `bold ${fs}px sans-serif`;
+  const tw = ctx.measureText(String(text)).width + 6;
+  const th = fs + 5;
+  const minY = opt.minY != null ? opt.minY : R.paneTop;
+  const maxY = opt.maxY != null ? opt.maxY : R.paneBottom;
+  const dx = opt.dx || 0, dy = opt.dy || 0;
+  const raw = [];
+  if (opt.align === 'center') {
+    raw.push({ align: 'center', x: x + dx, y: y - th - 4 + dy });
+    raw.push({ align: 'center', x: x + dx, y: y + 4 + dy });
+    raw.push({ align: 'center', x: x + dx, y: y - th - 18 + dy });
+    raw.push({ align: 'center', x: x + dx, y: y + 18 + dy });
+  } else if (opt.align === 'left' || opt.align === 'right') {
+    const a = opt.align;
+    raw.push({ align: a, x: (a === 'left' ? x + 6 : x - 6) + dx, y: y - th - 4 + dy });
+    raw.push({ align: a, x: (a === 'left' ? x + 6 : x - 6) + dx, y: y + 4 + dy });
+    raw.push({ align: a, x: (a === 'left' ? x + 6 : x - 6) + dx, y: y - th - 18 + dy });
+    raw.push({ align: a, x: (a === 'left' ? x + 6 : x - 6) + dx, y: y + 18 + dy });
+  } else {
+    raw.push({ align: 'left', x: x + 6 + dx, y: y - th - 4 + dy });
+    raw.push({ align: 'right', x: x - 6 + dx, y: y - th - 4 + dy });
+    raw.push({ align: 'left', x: x + 6 + dx, y: y + 4 + dy });
+    raw.push({ align: 'right', x: x - 6 + dx, y: y + 4 + dy });
+    raw.push({ align: 'center', x: x + dx, y: y - th - 10 + dy });
+    raw.push({ align: 'center', x: x + dx, y: y + 10 + dy });
+  }
+  const toRect = c => {
+    let left = c.align === 'left' ? c.x : (c.align === 'right' ? c.x - tw : c.x - tw / 2);
+    left = Math.max(2, Math.min(R.W - tw - 2, left));
+    const top = Math.max(minY, Math.min(maxY - th, c.y));
+    return { x: left, y: top, w: tw, h: th, align: c.align };
+  };
+  let chosen = null;
+  for (const c of raw) {
+    const r = toRect(c);
+    const box = { x: r.x, y: r.y, w: r.w, h: r.h };
+    if (!R.labels.some(l => _techOverlap(box, l)) && !(R.markerBoxes || []).some(m => _techOverlap(box, m))) { chosen = r; break; }
+  }
+  if (!chosen) chosen = toRect(raw[raw.length - 1]);
+  ctx.fillStyle = 'rgba(10,14,20,0.88)';
+  ctx.fillRect(chosen.x, chosen.y, chosen.w, chosen.h);
+  if (opt.border) {
+    ctx.strokeStyle = opt.border; ctx.lineWidth = 0.8;
+    ctx.strokeRect(chosen.x, chosen.y, chosen.w, chosen.h);
+  }
+  ctx.fillStyle = color; ctx.textAlign = 'left';
+  ctx.fillText(String(text), chosen.x + 3, chosen.y + chosen.h - 3);
+  const rec = { text: String(text), x: chosen.x, y: chosen.y, w: chosen.w, h: chosen.h, align: chosen.align };
+  R.labels.push(rec);
+  return rec;
+}
+
+function _techRange(data, spec, extra, zoomed) {
+  let hi = -Infinity, lo = Infinity;
+  for (let i = spec.startIdx; i < spec.endIdx; i++) {
+    const d = data[i]; if (!d) continue;
+    if (_techIsNum(d.high) && d.high > hi) hi = d.high;
+    if (_techIsNum(d.low) && d.low < lo) lo = d.low;
+  }
+  (extra || []).forEach(v => { if (_techIsNum(v)) { if (v > hi) hi = v; if (v < lo) lo = v; } });
+  if (!isFinite(hi) || !isFinite(lo)) return { hi: 1, lo: 0 };
+  if (hi === lo) { hi += 1; lo -= 1; }
+  const pad = (hi - lo) * (zoomed ? 0.06 : 0.07);
+  return { hi: hi + pad, lo: lo - pad };
+}
+
+function _techDrawPricePane(R, pane, spec, hi, lo) {
+  const ctx = R.ctx;
+  const lines = R.zoomed ? 4 : 2;
+  ctx.font = '9px sans-serif'; ctx.textAlign = 'right';
+  for (let k = 0; k <= lines; k++) {
+    const y = pane.top + pane.h * k / lines;
+    ctx.strokeStyle = '#1b2632'; ctx.lineWidth = 0.5;
+    ctx.beginPath(); ctx.moveTo(R.padL, y); ctx.lineTo(R.W - R.padR, y); ctx.stroke();
+    const price = hi - (hi - lo) * k / lines;
+    ctx.fillStyle = '#667788'; ctx.fillText(price.toFixed(2), R.padL - 4, y + 3);
+  }
+  ctx.strokeStyle = '#1e2a36'; ctx.lineWidth = 0.5;
+  ctx.beginPath(); ctx.moveTo(R.padL, pane.top + pane.h); ctx.lineTo(R.W - R.padR, pane.top + pane.h); ctx.stroke();
+  const count = spec.endIdx - spec.startIdx;
+  const cw = R.plotW / Math.max(1, count);
+  const bw = Math.max(1, Math.min(cw * 0.64, R.zoomed ? 9 : 7));
+  const yAt = v => pane.top + (hi - v) / (hi - lo) * pane.h;
+  for (let i = spec.startIdx; i < spec.endIdx; i++) {
+    const d = spec.data[i]; if (!d) continue;
+    const x = R.padL + (i - spec.startIdx + 0.5) * cw;
+    const up = d.close >= d.open; const col = up ? '#e74c3c' : '#2ecc71';
+    ctx.strokeStyle = col; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(x, yAt(d.high)); ctx.lineTo(x, yAt(d.low)); ctx.stroke();
+    ctx.fillStyle = col;
+    const top = Math.min(yAt(d.open), yAt(d.close));
+    const bh = Math.max(1, Math.abs(yAt(d.close) - yAt(d.open)));
+    ctx.fillRect(x - bw / 2, top, bw, bh);
+  }
+  return { pane, cw, bw, yAt, xAt: i => R.padL + (i - spec.startIdx + 0.5) * cw };
+}
+
+function _techLine(R, arr, color, width, spec, yFn, dash) {
+  if (!Array.isArray(arr)) return;
+  const ctx = R.ctx;
+  const cw = R.plotW / Math.max(1, spec.endIdx - spec.startIdx);
+  ctx.strokeStyle = color; ctx.lineWidth = width || 1;
+  if (dash && typeof ctx.setLineDash === 'function') ctx.setLineDash(dash);
+  ctx.beginPath();
+  let pen = false;
+  for (let i = spec.startIdx; i < spec.endIdx; i++) {
+    const v = arr[i];
+    if (!_techIsNum(v)) { pen = false; continue; }
+    const x = R.padL + (i - spec.startIdx + 0.5) * cw;
+    const y = yFn(v);
+    if (!pen) { ctx.moveTo(x, y); pen = true; } else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+  if (dash && typeof ctx.setLineDash === 'function') ctx.setLineDash([]);
+}
+
+function _techHLine(R, y, x1, x2, color, dash) {
+  const ctx = R.ctx;
+  ctx.strokeStyle = color; ctx.lineWidth = 0.7;
+  if (dash && typeof ctx.setLineDash === 'function') ctx.setLineDash(dash);
+  ctx.beginPath(); ctx.moveTo(x1, y); ctx.lineTo(x2, y); ctx.stroke();
+  if (dash && typeof ctx.setLineDash === 'function') ctx.setLineDash([]);
+}
+
+function _techPaneLabel(R, pane, text) {
+  const ctx = R.ctx;
+  ctx.fillStyle = '#556677'; ctx.font = '8px sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText(text, R.padL + 2, pane.top + 9);
+}
+
+function _techDot(R, x, y, color, radius, shape) {
+  const ctx = R.ctx;
+  const r = radius || (R.zoomed ? 5 : 3.4);
+  ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 1.3;
+  if (shape === 'square') {
+    const s = r * 1.7;
+    ctx.fillRect(x - s / 2, y - s / 2, s, s);
+    R.markerBoxes.push({ x: x - s / 2 - 1, y: y - s / 2 - 1, w: s + 2, h: s + 2 });
+  } else if (shape === 'hollow') {
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fillStyle = '#0f1419'; ctx.fill(); ctx.stroke();
+    R.markerBoxes.push({ x: x - r - 1, y: y - r - 1, w: 2 * r + 2, h: 2 * r + 2 });
+  } else {
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+    R.markerBoxes.push({ x: x - r - 1, y: y - r - 1, w: 2 * r + 2, h: 2 * r + 2 });
+  }
+}
+
+function _techDrawCrosshair(R, spec, hoverIdx, panes) {
+  if (!Number.isInteger(hoverIdx) || hoverIdx < spec.startIdx || hoverIdx >= spec.endIdx) return;
+  const cw = R.plotW / Math.max(1, spec.endIdx - spec.startIdx);
+  const x = R.padL + (hoverIdx - spec.startIdx + 0.5) * cw;
+  const ctx = R.ctx;
+  const lastPane = panes[panes.length - 1];
+  ctx.strokeStyle = 'rgba(255,255,255,0.38)'; ctx.lineWidth = 0.8;
+  if (typeof ctx.setLineDash === 'function') ctx.setLineDash([3, 3]);
+  ctx.beginPath(); ctx.moveTo(x, panes[0].top); ctx.lineTo(x, lastPane.top + lastPane.h); ctx.stroke();
+  if (typeof ctx.setLineDash === 'function') ctx.setLineDash([]);
+}
+
+function _techDrawDateAxis(R, spec) {
+  const ctx = R.ctx;
+  const count = spec.endIdx - spec.startIdx;
+  if (count <= 0) return;
+  const maxLabels = R.W < 340 ? 3 : (R.W < 620 ? 4 : 7);
+  const step = Math.max(1, Math.ceil(count / maxLabels));
+  const idxs = [];
+  for (let li = 0; li < count; li += step) idxs.push(li);
+  if (idxs.length && idxs[idxs.length - 1] !== count - 1) {
+    if (count - 1 - idxs[idxs.length - 1] >= Math.max(2, step * 0.45)) idxs.push(count - 1);
+    else idxs[idxs.length - 1] = count - 1;
+  }
+  ctx.font = '9px sans-serif'; ctx.textAlign = 'center'; ctx.fillStyle = '#667788';
+  const cw = R.plotW / Math.max(1, count);
+  idxs.forEach(li => {
+    const gi = spec.startIdx + li;
+    const d = spec.data[gi]; if (!d) return;
+    const label = String(d.date || '').slice(5, 10);
+    let x = R.padL + (li + 0.5) * cw;
+    x = Math.max(R.padL + 15, Math.min(R.W - R.padR - 15, x));
+    ctx.fillText(label, x, R.H - 5);
+  });
+}
+
+function _techShade(R, panes, x1, x2, fill, border) {
+  const ctx = R.ctx;
+  const l = Math.max(R.padL, x1), r = Math.min(R.W - R.padR, x2);
+  if (r <= l) return;
+  ctx.fillStyle = fill;
+  panes.forEach(p => ctx.fillRect(l, p.top, r - l, p.h));
+  if (border) {
+    ctx.strokeStyle = border; ctx.lineWidth = 0.7;
+    if (typeof ctx.setLineDash === 'function') ctx.setLineDash([3, 3]);
+    panes.forEach(p => {
+      ctx.beginPath();
+      ctx.moveTo(l, p.top); ctx.lineTo(l, p.top + p.h);
+      ctx.moveTo(r, p.top); ctx.lineTo(r, p.top + p.h);
+      ctx.stroke();
+    });
+    if (typeof ctx.setLineDash === 'function') ctx.setLineDash([]);
+  }
+}
+
+function _techDrawObsLine(R, spec, panes) {
+  const idx = spec.observeIdx;
+  if (!Number.isInteger(idx) || idx < spec.startIdx || idx >= spec.endIdx) return null;
+  const cw = R.plotW / Math.max(1, spec.endIdx - spec.startIdx);
+  const x = R.padL + (idx - spec.startIdx + 0.5) * cw;
+  const ctx = R.ctx;
+  const lastPane = panes[panes.length - 1];
+  ctx.strokeStyle = 'rgba(200,214,229,0.45)'; ctx.lineWidth = 0.8;
+  if (typeof ctx.setLineDash === 'function') ctx.setLineDash([3, 3]);
+  ctx.beginPath(); ctx.moveTo(x, panes[0].top); ctx.lineTo(x, lastPane.top + lastPane.h); ctx.stroke();
+  if (typeof ctx.setLineDash === 'function') ctx.setLineDash([]);
+  return x;
+}
+
+// ---------- 四类技术辅助图 ----------
+function _drawTechMacd(canvas, spec, zoomed, hoverIdx) {
+  const R = _techGfx(canvas, W => zoomed ? (W < 360 ? 400 : 460) : 184);
+  R.zoomed = zoomed;
+  R.paneTop = R.padT; R.paneBottom = R.H - R.padB;
+  const { ctx, W, H, padL, padR, padT, padB } = R;
+  const gap = 7;
+  const avail = H - padT - padB - gap;
+  const kH = Math.round(avail * 0.62);
+  const kPane = { top: padT, h: kH };
+  const macdPane = { top: padT + kH + gap, h: avail - kH };
+  const pts = spec.points || [];
+  const extra = []; pts.forEach(p => { if (_techIsNum(p.price)) extra.push(p.price); });
+  const range = _techRange(spec.data, spec, extra, zoomed);
+  const k = _techDrawPricePane(R, kPane, spec, range.hi, range.lo);
+  const xAt = k.xAt, cw = k.cw;
+  const ind = spec.ind || {};
+  let mMax = 0, mMin = 0, mCount = 0;
+  if (!spec.missing) {
+    for (let i = spec.startIdx; i < spec.endIdx; i++) {
+      ['dif', 'dea', 'macd'].forEach(key => {
+        const v = ind[key] && ind[key][i];
+        if (_techIsNum(v)) { if (v > mMax) mMax = v; if (v < mMin) mMin = v; mCount++; }
+      });
+    }
+  }
+  if (!spec.missing && mCount > 0) {
+    if (mMax === mMin) { mMax += 1; mMin -= 1; }
+    else { const p = (mMax - mMin) * 0.08; if (mMin < 0) mMin -= p; if (mMax > 0) mMax += p; }
+    const yM = v => macdPane.top + (mMax - v) / (mMax - mMin) * macdPane.h;
+    ctx.strokeStyle = '#1e2a36'; ctx.lineWidth = 0.5;
+    ctx.beginPath(); ctx.moveTo(padL, macdPane.top - gap / 2); ctx.lineTo(W - padR, macdPane.top - gap / 2); ctx.stroke();
+    const y0 = yM(0);
+    _techHLine(R, y0, padL, W - padR, '#2a3441', [3, 3]);
+    const hbw = Math.max(1, Math.min(cw * 0.55, zoomed ? 8 : 6));
+    for (let i = spec.startIdx; i < spec.endIdx; i++) {
+      const v = ind.macd && ind.macd[i]; if (!_techIsNum(v)) continue;
+      const x = xAt(i), y = yM(v);
+      ctx.fillStyle = v >= 0 ? 'rgba(231,76,60,0.75)' : 'rgba(46,204,113,0.75)';
+      ctx.fillRect(x - hbw / 2, Math.min(y, y0), hbw, Math.max(1, Math.abs(y - y0)));
+    }
+    _techLine(R, ind.dif, '#f1c40f', zoomed ? 1.5 : 1.1, spec, yM);
+    _techLine(R, ind.dea, '#3498db', zoomed ? 1.5 : 1.1, spec, yM);
+    _techPaneLabel(R, macdPane, 'MACD(12,26,9)');
+    ctx.fillStyle = '#667788'; ctx.font = '8px sans-serif'; ctx.textAlign = 'right';
+    ctx.fillText(mMax.toFixed(2), padL - 4, macdPane.top + 9);
+    ctx.fillText(mMin.toFixed(2), padL - 4, macdPane.top + macdPane.h - 2);
+    if (pts.length >= 2 && pts[0].idx >= spec.startIdx && pts[1].idx < spec.endIdx) {
+      ctx.strokeStyle = pts[0].color || '#9b59b6'; ctx.lineWidth = zoomed ? 1.5 : 1.1;
+      if (typeof ctx.setLineDash === 'function') ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(xAt(pts[0].idx), k.yAt(pts[0].price));
+      ctx.lineTo(xAt(pts[1].idx), k.yAt(pts[1].price));
+      ctx.stroke();
+      if (typeof ctx.setLineDash === 'function') ctx.setLineDash([]);
+    }
+    pts.forEach(pt => {
+      if (!pt || !Number.isInteger(pt.idx) || pt.idx < spec.startIdx || pt.idx >= spec.endIdx) return;
+      const x = xAt(pt.idx), yP = k.yAt(pt.price);
+      const col = pt.color || '#e67e22';
+      const dateShort = String(pt.date || '').slice(5, 10);
+      _techDot(R, x, yP, col, zoomed ? 5 : 3.6, 'dot');
+      const pText = zoomed ? `${pt.label} ${dateShort} 价${Number(pt.price).toFixed(2)}` : `${pt.short} ${dateShort} ${Number(pt.price).toFixed(2)}`;
+      _techPlaceLabel(R, pText, x, yP, col, { fontSize: zoomed ? 11 : 9, border: col, minY: padT, maxY: kPane.top + kPane.h - 1 });
+      const marks = (pt.marks && pt.marks.length) ? pt.marks : ['dif'];
+      marks.forEach(m => {
+        const val = m === 'macd' ? pt.macd : pt.dif;
+        if (!_techIsNum(val)) return;
+        const yI = yM(val);
+        ctx.strokeStyle = col; ctx.lineWidth = 0.8;
+        if (typeof ctx.setLineDash === 'function') ctx.setLineDash([2, 2]);
+        ctx.beginPath(); ctx.moveTo(x, yP); ctx.lineTo(x, yI); ctx.stroke();
+        if (typeof ctx.setLineDash === 'function') ctx.setLineDash([]);
+        if (m === 'macd') _techDot(R, x, yI, col, zoomed ? 4.5 : 3, 'square');
+        else _techDot(R, x, yI, col, zoomed ? 4.5 : 3.2, 'hollow');
+        const indText = m === 'macd' ? `MACD柱 ${val.toFixed(2)}` : `DIF ${val.toFixed(2)}`;
+        _techPlaceLabel(R, indText, x, yI, col, { fontSize: zoomed ? 10 : 8.5, minY: macdPane.top + 1, maxY: macdPane.top + macdPane.h - 1 });
+      });
+    });
+  } else {
+    _techPaneLabel(R, macdPane, 'MACD 指标缺失');
+  }
+  _techDrawCrosshair(R, spec, hoverIdx, [kPane, macdPane]);
+  _techDrawDateAxis(R, spec);
+  return R;
+}
+
+function _drawTechVol(canvas, spec, zoomed, hoverIdx) {
+  const R = _techGfx(canvas, W => zoomed ? (W < 360 ? 400 : 460) : 184);
+  R.zoomed = zoomed;
+  R.paneTop = R.padT; R.paneBottom = R.H - R.padB;
+  const { ctx, W, H, padL, padR, padT, padB } = R;
+  const gap = 7;
+  const avail = H - padT - padB - gap;
+  const kH = Math.round(avail * 0.64);
+  const kPane = { top: padT, h: kH };
+  const volPane = { top: padT + kH + gap, h: avail - kH };
+  const range = _techRange(spec.data, spec, [], zoomed);
+  const k = _techDrawPricePane(R, kPane, spec, range.hi, range.lo);
+  const xAt = k.xAt, cw = k.cw;
+  const ind = spec.ind || {};
+  let vMax = 0;
+  for (let i = spec.startIdx; i < spec.endIdx; i++) {
+    const v = spec.data[i] && spec.data[i].volume;
+    if (_techIsNum(v) && v > vMax) vMax = v;
+  }
+  ['vma5', 'vma20'].forEach(key => {
+    const arr = ind[key]; if (!Array.isArray(arr)) return;
+    for (let i = spec.startIdx; i < spec.endIdx; i++) { const v = arr[i]; if (_techIsNum(v) && v > vMax) vMax = v; }
+  });
+  if (!(vMax > 0)) vMax = 1;
+  vMax *= 1.08;
+  const yV = v => volPane.top + volPane.h - (v / vMax) * volPane.h;
+  ctx.strokeStyle = '#1e2a36'; ctx.lineWidth = 0.5;
+  ctx.beginPath(); ctx.moveTo(padL, volPane.top - gap / 2); ctx.lineTo(W - padR, volPane.top - gap / 2); ctx.stroke();
+  const vbw = Math.max(1, Math.min(cw * 0.62, zoomed ? 9 : 7));
+  for (let i = spec.startIdx; i < spec.endIdx; i++) {
+    const d = spec.data[i]; if (!d || !_techIsNum(d.volume)) continue;
+    const x = xAt(i);
+    ctx.fillStyle = d.close >= d.open ? 'rgba(231,76,60,0.55)' : 'rgba(46,204,113,0.55)';
+    ctx.fillRect(x - vbw / 2, yV(d.volume), vbw, Math.max(1, volPane.top + volPane.h - yV(d.volume)));
+  }
+  if (!spec.missVma) {
+    _techLine(R, ind.vma5, '#f39c12', zoomed ? 1.5 : 1.1, spec, yV);
+    _techLine(R, ind.vma20, '#9b59b6', zoomed ? 1.5 : 1.1, spec, yV);
+  }
+  _techPaneLabel(R, volPane, '成交量 / VMA5 / VMA20');
+  ctx.fillStyle = '#667788'; ctx.font = '8px sans-serif'; ctx.textAlign = 'right';
+  ctx.fillText(_techVolStr(vMax), padL - 4, volPane.top + 9);
+  const signals = spec.signals || [];
+  const intervalSignals = signals.filter(s => s.startIdx != null && s.endIdx != null);
+  intervalSignals.forEach(s => {
+    const x1 = xAt(s.startIdx) - cw / 2, x2 = xAt(s.endIdx) + cw / 2;
+    _techShade(R, [kPane, volPane], x1, x2, 'rgba(243,156,18,0.10)', 'rgba(243,156,18,0.45)');
+  });
+  signals.filter(s => s.idx != null).forEach(s => {
+    const d = spec.data[s.idx]; if (!d) return;
+    const price = s.kind === 'topVolume' ? d.high : d.low;
+    const x = xAt(s.idx), y = k.yAt(price);
+    _techDot(R, x, y, s.color, zoomed ? 5 : 3.6, 'dot');
+    const dateShort = String(d.date || '').slice(5, 10);
+    const txt = zoomed ? `${s.label} ${dateShort} 价${Number(price).toFixed(2)}` : `${s.kind === 'topVolume' ? '20日高' : '20日低'} ${dateShort} ${Number(price).toFixed(2)}`;
+    _techPlaceLabel(R, txt, x, y, s.color, { fontSize: zoomed ? 11 : 9, border: s.color, minY: padT, maxY: kPane.top + kPane.h - 1 });
+  });
+  intervalSignals.forEach(s => {
+    const mid = (s.startIdx + s.endIdx) / 2;
+    const xm = xAt(mid);
+    const pct = _techIsNum(spec.priceChange5) ? `${spec.priceChange5 >= 0 ? '+' : ''}${(spec.priceChange5 * 100).toFixed(1)}%` : '';
+    const d1 = String((spec.data[s.startIdx] && spec.data[s.startIdx].date) || '').slice(5, 10);
+    const d2 = String((spec.data[s.endIdx] && spec.data[s.endIdx].date) || '').slice(5, 10);
+    const txt = zoomed ? `${s.label} ${d1}~${d2} 区间涨跌 ${pct}` : `${s.label} ${d1}~${d2} ${pct}`;
+    _techPlaceLabel(R, txt, xm, kPane.top + 12, s.color, { fontSize: zoomed ? 11 : 9, border: s.color, minY: padT, maxY: kPane.top + kPane.h - 1, align: 'center' });
+  });
+  const obsX = _techDrawObsLine(R, spec, [kPane, volPane]);
+  if (obsX != null) {
+    const d = spec.data[spec.observeIdx];
+    const ds = String((d && d.date) || '').slice(5, 10);
+    _techPlaceLabel(R, `观察日 ${ds}`, obsX, kPane.top + 10, '#c8d6e5', { fontSize: zoomed ? 10 : 8.5, minY: padT, maxY: kPane.top + kPane.h - 1 });
+  }
+  _techDrawCrosshair(R, spec, hoverIdx, [kPane, volPane]);
+  _techDrawDateAxis(R, spec);
+  return R;
+}
+
+function _drawTechRsi(canvas, spec, zoomed, hoverIdx) {
+  const R = _techGfx(canvas, W => zoomed ? (W < 360 ? 460 : 520) : 212);
+  R.zoomed = zoomed;
+  R.paneTop = R.padT; R.paneBottom = R.H - R.padB;
+  const { ctx, W, H, padL, padR, padT, padB } = R;
+  const gap = 7;
+  const avail = H - padT - padB - gap * 2;
+  const kH = Math.round(avail * (zoomed ? 0.50 : 0.48));
+  const rsiH = Math.round(avail * 0.24);
+  const kdjH = avail - kH - rsiH;
+  const kPane = { top: padT, h: kH };
+  const rsiPane = { top: padT + kH + gap, h: rsiH };
+  const kdjPane = { top: rsiPane.top + rsiH + gap, h: kdjH };
+  const range = _techRange(spec.data, spec, [], zoomed);
+  const k = _techDrawPricePane(R, kPane, spec, range.hi, range.lo);
+  const xAt = k.xAt, cw = k.cw;
+  const ind = spec.ind || {};
+  const rk = spec.rk || {};
+  if (!spec.missing) {
+    // RSI pane：固定 0-100，30/70 参考线
+    const yR = v => rsiPane.top + (100 - v) / 100 * rsiPane.h;
+    ctx.strokeStyle = '#1e2a36'; ctx.lineWidth = 0.5;
+    ctx.beginPath(); ctx.moveTo(padL, rsiPane.top - gap / 2); ctx.lineTo(W - padR, rsiPane.top - gap / 2); ctx.stroke();
+    _techHLine(R, yR(70), padL, W - padR, 'rgba(46,204,113,0.55)', [3, 3]);
+    _techHLine(R, yR(30), padL, W - padR, 'rgba(231,76,60,0.55)', [3, 3]);
+    _techHLine(R, yR(50), padL, W - padR, 'rgba(42,52,65,0.85)', [2, 3]);
+    ctx.fillStyle = '#667788'; ctx.font = '8px sans-serif'; ctx.textAlign = 'right';
+    ctx.fillText('70', padL - 4, yR(70) + 3);
+    ctx.fillText('30', padL - 4, yR(30) + 3);
+    _techLine(R, ind.rsi, '#f39c12', zoomed ? 1.6 : 1.1, spec, yR);
+    _techPaneLabel(R, rsiPane, 'RSI(14)');
+    // KDJ pane：按可见 K/D/J 自己的刻度，允许 J 超出 0-100
+    let dMin = Infinity, dMax = -Infinity, dCount = 0;
+    for (let i = spec.startIdx; i < spec.endIdx; i++) {
+      ['kdj_k', 'kdj_d', 'kdj_j'].forEach(key => {
+        const v = ind[key] && ind[key][i];
+        if (_techIsNum(v)) { if (v < dMin) dMin = v; if (v > dMax) dMax = v; dCount++; }
+      });
+    }
+    if (dCount > 0) {
+      if (dMin === dMax) { dMin -= 1; dMax += 1; }
+      else { const p = (dMax - dMin) * 0.08; dMin -= p; dMax += p; }
+      const yK = v => kdjPane.top + (dMax - v) / (dMax - dMin) * kdjPane.h;
+      ctx.strokeStyle = '#1e2a36'; ctx.lineWidth = 0.5;
+      ctx.beginPath(); ctx.moveTo(padL, kdjPane.top - gap / 2); ctx.lineTo(W - padR, kdjPane.top - gap / 2); ctx.stroke();
+      if (20 > dMin && 20 < dMax) _techHLine(R, yK(20), padL, W - padR, 'rgba(42,52,65,0.85)', [2, 3]);
+      if (80 > dMin && 80 < dMax) _techHLine(R, yK(80), padL, W - padR, 'rgba(42,52,65,0.85)', [2, 3]);
+      _techLine(R, ind.kdj_k, '#f1c40f', zoomed ? 1.4 : 1.0, spec, yK);
+      _techLine(R, ind.kdj_d, '#3498db', zoomed ? 1.4 : 1.0, spec, yK);
+      _techLine(R, ind.kdj_j, '#9b59b6', zoomed ? 1.4 : 1.0, spec, yK);
+      _techPaneLabel(R, kdjPane, 'KDJ(9,3,3)');
+      ctx.fillStyle = '#667788'; ctx.font = '8px sans-serif'; ctx.textAlign = 'right';
+      ctx.fillText(dMax.toFixed(1), padL - 4, kdjPane.top + 9);
+      ctx.fillText(dMin.toFixed(1), padL - 4, kdjPane.top + kdjPane.h - 2);
+      const last = spec.observeIdx, prev = spec.prevIdx;
+      const inWin = idx => Number.isInteger(idx) && idx >= spec.startIdx && idx < spec.endIdx;
+      _techDrawObsLine(R, spec, [kPane, rsiPane, kdjPane]);
+      if (inWin(last)) {
+        const d = spec.data[last];
+        const ds = String((d && d.date) || '').slice(5, 10);
+        const rsiV = ind.rsi[last];
+        if (_techIsNum(rsiV)) {
+          const x = xAt(last), y = yR(rsiV);
+          if ((rk.rsiCross === 'up30' || rk.rsiCross === 'down70') && inWin(prev)) {
+            const pv = ind.rsi[prev];
+            if (_techIsNum(pv)) {
+              ctx.strokeStyle = '#f39c12'; ctx.lineWidth = 1.2;
+              ctx.beginPath(); ctx.moveTo(xAt(prev), yR(pv)); ctx.lineTo(x, y); ctx.stroke();
+              _techDot(R, xAt(prev), yR(pv), '#f39c12', zoomed ? 3.5 : 2.6, 'dot');
+            }
+            const col = rk.rsiCross === 'up30' ? '#e74c3c' : '#2ecc71';
+            _techDot(R, x, y, col, zoomed ? 4.5 : 3.2, 'dot');
+            const txt = rk.rsiCross === 'up30' ? `RSI上穿30 ${rsiV.toFixed(1)}` : `RSI下穿70 ${rsiV.toFixed(1)}`;
+            _techPlaceLabel(R, txt, x, y, col, { fontSize: zoomed ? 10 : 8.5, border: col, minY: rsiPane.top + 1, maxY: rsiPane.top + rsiPane.h - 1 });
+          } else if (rk.rsiOversold || rk.rsiOverbought) {
+            const col = rk.rsiOversold ? '#e74c3c' : '#2ecc71';
+            _techDot(R, x, y, col, zoomed ? 4.5 : 3.2, 'dot');
+            _techPlaceLabel(R, rk.rsiOversold ? `RSI超卖 ${rsiV.toFixed(1)}` : `RSI超买 ${rsiV.toFixed(1)}`, x, y, col, { fontSize: zoomed ? 10 : 8.5, border: col, minY: rsiPane.top + 1, maxY: rsiPane.top + rsiPane.h - 1 });
+          } else {
+            _techDot(R, x, y, '#f39c12', zoomed ? 4 : 3, 'dot');
+          }
+        }
+        const kv = ind.kdj_k[last], dv = ind.kdj_d[last];
+        if (rk.kdjCross && _techIsNum(kv) && _techIsNum(dv)) {
+          const x = xAt(last), yk = yK(kv), yd = yK(dv);
+          const col = rk.kdjCross === 'golden' ? '#e74c3c' : '#2ecc71';
+          if (inWin(prev)) {
+            if (_techIsNum(ind.kdj_k[prev])) _techDot(R, xAt(prev), yK(ind.kdj_k[prev]), '#f1c40f', zoomed ? 3.5 : 2.5, 'dot');
+            if (_techIsNum(ind.kdj_d[prev])) _techDot(R, xAt(prev), yK(ind.kdj_d[prev]), '#3498db', zoomed ? 3.5 : 2.5, 'dot');
+          }
+          _techDot(R, x, yk, '#f1c40f', zoomed ? 4.5 : 3.2, 'dot');
+          _techDot(R, x, yd, '#3498db', zoomed ? 4.5 : 3.2, 'dot');
+          const txt = zoomed
+            ? `${rk.kdjCross === 'golden' ? 'KDJ金叉' : 'KDJ死叉'} ${ds} K${kv.toFixed(1)} D${dv.toFixed(1)}`
+            : `${rk.kdjCross === 'golden' ? 'KDJ金叉' : 'KDJ死叉'} ${ds} K${kv.toFixed(1)}`;
+          _techPlaceLabel(R, txt, x, (yk + yd) / 2, col, { fontSize: zoomed ? 10 : 8.5, border: col, minY: kdjPane.top + 1, maxY: kdjPane.top + kdjPane.h - 1 });
+        }
+        _techPlaceLabel(R, `观察日 ${ds}`, xAt(last), kPane.top + 10, '#c8d6e5', { fontSize: zoomed ? 10 : 8.5, minY: padT, maxY: kPane.top + kPane.h - 1 });
+      }
+    }
+  } else {
+    _techPaneLabel(R, kPane, 'RSI/KDJ 指标不可用');
+  }
+  _techDrawCrosshair(R, spec, hoverIdx, spec.missing ? [kPane] : [kPane, rsiPane, kdjPane]);
+  _techDrawDateAxis(R, spec);
+  return R;
+}
+
+function _drawTechBoll(canvas, spec, zoomed, hoverIdx) {
+  const R = _techGfx(canvas, W => zoomed ? (W < 360 ? 380 : 440) : 184);
+  R.zoomed = zoomed;
+  R.paneTop = R.padT; R.paneBottom = R.H - R.padB;
+  const { ctx, W, H, padL, padR, padT, padB } = R;
+  const kPane = { top: padT, h: H - padT - padB };
+  const ind = spec.ind || {};
+  const extra = [];
+  ['boll_up', 'boll_mid', 'boll_low'].forEach(key => {
+    const arr = ind[key]; if (!Array.isArray(arr)) return;
+    for (let i = spec.startIdx; i < spec.endIdx; i++) { const v = arr[i]; if (_techIsNum(v)) extra.push(v); }
+  });
+  const range = _techRange(spec.data, spec, extra, zoomed);
+  const count = spec.endIdx - spec.startIdx;
+  const cw = R.plotW / Math.max(1, count);
+  const xAt = i => padL + (i - spec.startIdx + 0.5) * cw;
+  // 收窄区段底色先画，K线/网格/轨道覆盖其上
+  if (spec.squeezeZone) {
+    const z = spec.squeezeZone;
+    const x1 = Math.max(padL, xAt(z.startIdx) - cw / 2);
+    const x2 = Math.min(W - padR, xAt(z.endIdx) + cw / 2);
+    if (x2 > x1) {
+      ctx.fillStyle = 'rgba(243,156,18,0.12)';
+      ctx.fillRect(x1, kPane.top, x2 - x1, kPane.h);
+      ctx.strokeStyle = 'rgba(243,156,18,0.4)'; ctx.lineWidth = 0.7;
+      if (typeof ctx.setLineDash === 'function') ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(x1, kPane.top); ctx.lineTo(x1, kPane.top + kPane.h);
+      ctx.moveTo(x2, kPane.top); ctx.lineTo(x2, kPane.top + kPane.h);
+      ctx.stroke();
+      if (typeof ctx.setLineDash === 'function') ctx.setLineDash([]);
+    }
+  }
+  const k = _techDrawPricePane(R, kPane, spec, range.hi, range.lo);
+  if (!spec.missing) {
+    _techLine(R, ind.boll_up, '#2ecc71', zoomed ? 1.6 : 1.1, spec, k.yAt);
+    _techLine(R, ind.boll_mid, '#f39c12', zoomed ? 1.4 : 1.0, spec, k.yAt);
+    _techLine(R, ind.boll_low, '#e74c3c', zoomed ? 1.6 : 1.1, spec, k.yAt);
+    _techPaneLabel(R, kPane, 'BOLL(20,2)');
+    const last = spec.observeIdx;
+    const inWin = idx => Number.isInteger(idx) && idx >= spec.startIdx && idx < spec.endIdx;
+    if (inWin(last)) {
+      const d = spec.data[last];
+      const ds = String((d && d.date) || '').slice(5, 10);
+      const closeV = d && d.close;
+      const upV = ind.boll_up && ind.boll_up[last];
+      const midV = ind.boll_mid && ind.boll_mid[last];
+      const lowV = ind.boll_low && ind.boll_low[last];
+      const bl = spec.bl || {};
+      const isBreakUp = bl.breakUp === true || bl.squeezeBreakUp === true;
+      const isBreakDown = bl.breakDown === true || bl.squeezeBreakDown === true;
+      const x = xAt(last);
+      _techDrawObsLine(R, spec, [kPane]);
+      if (_techIsNum(closeV)) _techDot(R, x, k.yAt(closeV), d.close >= d.open ? '#e74c3c' : '#2ecc71', zoomed ? 4 : 3, 'dot');
+      if (isBreakUp && _techIsNum(upV)) {
+        _techDot(R, x, k.yAt(upV), '#2ecc71', zoomed ? 4.5 : 3.2, 'hollow');
+        const txt = zoomed ? `突破上轨：收盘 ${Number(closeV).toFixed(2)} > 上轨 ${upV.toFixed(2)}` : `收${Number(closeV).toFixed(2)}>上轨${upV.toFixed(2)}`;
+        _techPlaceLabel(R, txt, x, k.yAt(upV), '#2ecc71', { fontSize: zoomed ? 10 : 8.5, border: '#2ecc71', minY: padT, maxY: kPane.top + kPane.h - 1 });
+      } else if (isBreakDown && _techIsNum(lowV)) {
+        _techDot(R, x, k.yAt(lowV), '#e74c3c', zoomed ? 4.5 : 3.2, 'hollow');
+        const txt = zoomed ? `跌破下轨：收盘 ${Number(closeV).toFixed(2)} < 下轨 ${lowV.toFixed(2)}` : `收${Number(closeV).toFixed(2)}<下轨${lowV.toFixed(2)}`;
+        _techPlaceLabel(R, txt, x, k.yAt(lowV), '#e74c3c', { fontSize: zoomed ? 10 : 8.5, border: '#e74c3c', minY: padT, maxY: kPane.top + kPane.h - 1 });
+      } else if (spec.squeezeZone) {
+        [['上', upV, '#2ecc71'], ['中', midV, '#f39c12'], ['下', lowV, '#e74c3c']].forEach(([nm, v, col]) => {
+          if (!_techIsNum(v)) return;
+          _techDot(R, x, k.yAt(v), col, zoomed ? 4 : 2.8, 'dot');
+          const txt = zoomed ? `${nm}轨 ${v.toFixed(2)}` : `${nm}${v.toFixed(2)}`;
+          _techPlaceLabel(R, txt, x, k.yAt(v), col, { fontSize: zoomed ? 10 : 8.5, border: col, minY: padT, maxY: kPane.top + kPane.h - 1 });
+        });
+      }
+      if (spec.squeezeZone) {
+        const z = spec.squeezeZone;
+        const d1 = String((spec.data[z.startIdx] && spec.data[z.startIdx].date) || '').slice(5, 10);
+        const d2 = String((spec.data[z.endIdx] && spec.data[z.endIdx].date) || '').slice(5, 10);
+        const days = z.endIdx - z.startIdx + 1;
+        const txt = days === 1
+          ? `收口观察日 ${d2}`
+          : (zoomed ? `收窄区段 ${d1}~${d2}（${days}日）` : `收窄 ${d1}~${d2}（${days}日）`);
+        const xm = (xAt(z.startIdx) + xAt(z.endIdx)) / 2;
+        _techPlaceLabel(R, txt, xm, kPane.top + 12, '#f39c12', { fontSize: zoomed ? 11 : 9, border: '#f39c12', minY: padT, maxY: kPane.top + kPane.h - 1, align: 'center' });
+      } else {
+        _techPlaceLabel(R, `观察日 ${ds}`, x, kPane.top + 10, '#c8d6e5', { fontSize: zoomed ? 10 : 8.5, minY: padT, maxY: kPane.top + kPane.h - 1 });
+      }
+    }
+  } else {
+    _techPaneLabel(R, kPane, 'BOLL 指标缺失');
+  }
+  _techDrawCrosshair(R, spec, hoverIdx, [kPane]);
+  _techDrawDateAxis(R, spec);
+  return R;
+}
+
+function drawTechChart(key, canvas, opts) {
+  opts = opts || {};
+  if (!TECH_CTX || !canvas) return null;
+  if (!TECH_CTX.specs) TECH_CTX.specs = buildTechSpecs(TECH_CTX);
+  const spec = TECH_CTX.specs[key];
+  if (!spec) return null;
+  const zoomed = !!opts.zoomed;
+  const rawHover = opts.hoverIdx !== undefined ? opts.hoverIdx : TECH_VIEW.hover[key];
+  const hoverIdx = (Number.isInteger(rawHover) && rawHover >= spec.startIdx && rawHover < spec.endIdx) ? rawHover : null;
+  let R;
+  if (key === 'macd') R = _drawTechMacd(canvas, spec, zoomed, hoverIdx);
+  else if (key === 'vol') R = _drawTechVol(canvas, spec, zoomed, hoverIdx);
+  else if (key === 'rsi') R = _drawTechRsi(canvas, spec, zoomed, hoverIdx);
+  else if (key === 'boll') R = _drawTechBoll(canvas, spec, zoomed, hoverIdx);
+  if (R) {
+    canvas.__tech = {
+      key, startIdx: spec.startIdx, endIdx: spec.endIdx, zoomed, hoverIdx,
+      labels: R.labels || [], W: R.W, H: R.H, padL: R.padL, padR: R.padR, plotW: R.plotW,
+      paneTop: R.paneTop, paneBottom: R.paneBottom
+    };
+  }
+  return R;
+}
+
+function techIdxFromEvent(canvas, ev) {
+  const t = canvas && canvas.__tech;
+  if (!t) return null;
+  let cx = null;
+  if (ev && typeof ev.clientX === 'number') cx = ev.clientX;
+  else if (ev && ev.touches && ev.touches[0]) cx = ev.touches[0].clientX;
+  if (cx == null) return null;
+  const rect = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { left: 0, width: t.W };
+  // CSS 显示宽度可能小于绘图最小宽度（如 205px 卡片，画布按 220px 绘制），触点需按比例换算到绘图坐标
+  const shownW = rect && rect.width > 0 ? rect.width : t.W;
+  const scale = shownW > 0 ? t.W / shownW : 1;
+  const x = (cx - (rect.left || 0)) * scale;
+  const count = t.endIdx - t.startIdx;
+  if (count <= 0 || t.plotW <= 0) return null;
+  let local = Math.floor((x - t.padL) / (t.plotW / count));
+  if (local < 0) local = 0;
+  if (local >= count) local = count - 1;
+  return t.startIdx + local;
+}
+
+function setTechHover(key, idx, zoomed) {
+  if (!TECH_CTX || !TECH_CTX.specs) return;
+  const spec = TECH_CTX.specs[key];
+  if (!spec || !Number.isInteger(idx) || idx < spec.startIdx || idx >= spec.endIdx) return;
+  TECH_VIEW.hover[key] = idx;
+  if (zoomed) {
+    const canvas = document.getElementById('techZoomCanvas');
+    if (canvas) drawTechChart(key, canvas, { zoomed: true, hoverIdx: idx });
+    const ro = document.getElementById('techZoomReadout');
+    if (ro) ro.textContent = techReadout(key, idx);
+  } else {
+    const d = TECH_DEFS[key];
+    const canvas = document.getElementById('techChart' + d.suffix);
+    if (canvas) drawTechChart(key, canvas, { zoomed: false, hoverIdx: idx });
+    const ro = document.getElementById('techReadout' + d.suffix);
+    if (ro) ro.textContent = techReadout(key, idx);
+  }
+}
+
+function attachTechInteractions(canvas, key, zoomed) {
+  if (!canvas) return;
+  canvas.onpointermove = function (ev) {
+    const idx = techIdxFromEvent(canvas, ev);
+    if (idx != null) setTechHover(key, idx, zoomed);
+  };
+  canvas.onpointerdown = function (ev) {
+    const idx = techIdxFromEvent(canvas, ev);
+    if (idx != null) setTechHover(key, idx, zoomed);
+  };
+  canvas.onclick = function (ev) {
+    const idx = techIdxFromEvent(canvas, ev);
+    if (idx != null) setTechHover(key, idx, zoomed);
+    if (!zoomed) openTechZoom(key);
+  };
+}
+
+function _techZoomChipHtml(spec) {
+  let html = '';
+  if (spec.key === 'macd') {
+    if (spec.hasTop) html += `<button type="button" class="tech-chip${spec.side === 'top' ? ' active' : ''}" onclick="setTechMacdSide('top')">顶背离</button>`;
+    if (spec.hasBottom) html += `<button type="button" class="tech-chip${spec.side === 'bottom' ? ' active' : ''}" onclick="setTechMacdSide('bottom')">底背离</button>`;
+  }
+  return html;
+}
+function techActionsHtml(spec) {
+  return _techZoomChipHtml(spec) + `<button type="button" class="tech-zoom-btn" onclick="openTechZoom('${spec.key}')">放大</button>`;
+}
+
+function drawTechCharts() {
+  if (!TECH_CTX || !Array.isArray(TECH_CTX.data) || !TECH_CTX.data.length) return;
+  TECH_CTX.specs = buildTechSpecs(TECH_CTX);
+  TECH_CHART_KEYS.forEach(key => {
+    const spec = TECH_CTX.specs[key];
+    if (!spec) return;
+    const d = TECH_DEFS[key];
+    const count = spec.endIdx - spec.startIdx;
+    const title = document.getElementById('techTitle' + d.suffix);
+    if (title) {
+      const mode = spec.isBacktest ? `回测截止 ${spec.lastDate}` : `截止 ${spec.lastDate}`;
+      title.textContent = `${d.chart} · ${spec.expanded ? '近' + count + '根(自动扩展)' : '近' + count + '根'} · ${mode}`;
+    }
+    const actions = document.getElementById('techActions' + d.suffix);
+    if (actions) actions.innerHTML = techActionsHtml(spec);
+    const legend = document.getElementById('techLegend' + d.suffix);
+    if (legend) legend.innerHTML = _techLegendHtml(key);
+    const status = document.getElementById('techStatus' + d.suffix);
+    if (status) status.textContent = spec.status || '';
+    const canvas = document.getElementById('techChart' + d.suffix);
+    if (canvas) {
+      drawTechChart(key, canvas, { zoomed: false });
+      attachTechInteractions(canvas, key, false);
+    }
+    const ro = document.getElementById('techReadout' + d.suffix);
+    if (ro) ro.textContent = techReadout(key, spec.endIdx - 1);
+  });
+  if (TECH_VIEW.zoomKey && TECH_CTX.specs[TECH_VIEW.zoomKey]) drawTechZoomChart();
+}
+
+function drawTechZoomChart() {
+  const key = TECH_VIEW.zoomKey;
+  if (!key || !TECH_CTX || !TECH_CTX.specs) return;
+  const spec = TECH_CTX.specs[key];
+  const canvas = document.getElementById('techZoomCanvas');
+  if (!spec || !canvas) return;
+  const d = TECH_DEFS[key];
+  const title = document.getElementById('techZoomTitle');
+  if (title) title.textContent = `${d.label} · ${d.chart}`;
+  const sub = document.getElementById('techZoomSub');
+  if (sub) {
+    const who = (TECH_CTX.name && TECH_CTX.name !== TECH_CTX.code)
+      ? `${TECH_CTX.name} ${TECH_CTX.code || ''}`.trim()
+      : (TECH_CTX.code || TECH_CTX.name || '');
+    sub.textContent = `${who ? who + ' · ' : ''}${spec.isBacktest ? '回测截止' : '数据截止'} ${spec.lastDate} · 显示 ${spec.endIdx - spec.startIdx} 根日K（与结论同一批数据、同一分析截止日）`;
+  }
+  const zt = document.getElementById('techZoomActions');
+  if (zt) zt.innerHTML = _techZoomChipHtml(spec);
+  const zl = document.getElementById('techZoomLegend');
+  if (zl) zl.innerHTML = _techLegendHtml(key);
+  const zs = document.getElementById('techZoomStatus');
+  if (zs) zs.textContent = spec.status || '';
+  let idx = TECH_VIEW.hover[key];
+  if (!Number.isInteger(idx) || idx < spec.startIdx || idx >= spec.endIdx) {
+    idx = (spec.focusIdx != null && spec.focusIdx >= spec.startIdx && spec.focusIdx < spec.endIdx) ? spec.focusIdx : spec.endIdx - 1;
+  }
+  drawTechChart(key, canvas, { zoomed: true, hoverIdx: idx });
+  attachTechInteractions(canvas, key, true);
+  const ro = document.getElementById('techZoomReadout');
+  if (ro) ro.textContent = techReadout(key, idx);
+}
+
+function openTechZoom(key) {
+  if (!TECH_CTX || !TECH_DEFS[key]) return;
+  if (!TECH_CTX.specs) TECH_CTX.specs = buildTechSpecs(TECH_CTX);
+  if (!TECH_CTX.specs[key]) return;
+  const overlay = document.getElementById('techZoomOverlay');
+  if (!overlay) return;
+  TECH_VIEW.zoomKey = key;
+  TECH_VIEW.lastTriggerKey = key;
+  if (overlay.classList) overlay.classList.add('open');
+  overlay.style.display = 'flex';
+  if (document.body && document.body.style) document.body.style.overflow = 'hidden';
+  drawTechZoomChart();
+  const cb = document.getElementById('techZoomClose');
+  if (cb && typeof cb.focus === 'function') {
+    try { cb.focus({ preventScroll: true }); } catch (e) { try { cb.focus(); } catch (e2) {} }
+  }
+}
+
+function closeTechZoom() {
+  const overlay = document.getElementById('techZoomOverlay');
+  if (overlay) {
+    if (overlay.classList) overlay.classList.remove('open');
+    overlay.style.display = 'none';
+  }
+  if (document.body && document.body.style) document.body.style.overflow = '';
+  const key = TECH_VIEW.zoomKey || TECH_VIEW.lastTriggerKey;
+  TECH_VIEW.zoomKey = null;
+  if (key && TECH_DEFS[key]) {
+    const btn = document.getElementById('techActions' + TECH_DEFS[key].suffix);
+    if (btn && typeof btn.querySelector === 'function') {
+      const zb = btn.querySelector('.tech-zoom-btn');
+      if (zb && typeof zb.focus === 'function') { try { zb.focus({ preventScroll: true }); } catch (e) {} }
+    }
+  }
+}
+
+function setTechMacdSide(side) {
+  if (!TECH_CTX || !TECH_CTX.specs || !TECH_CTX.specs.macd) return;
+  const cur = TECH_CTX.specs.macd;
+  if (side === 'top' && !cur.hasTop) return;
+  if (side === 'bottom' && !cur.hasBottom) return;
+  if (side !== 'top' && side !== 'bottom') return;
+  TECH_VIEW.macdSide = side;
+  TECH_VIEW.hover.macd = null;
+  const spec = buildTechMacdSpec(TECH_CTX);
+  TECH_CTX.specs.macd = spec;
+  const d = TECH_DEFS.macd;
+  const actions = document.getElementById('techActions' + d.suffix);
+  if (actions) actions.innerHTML = techActionsHtml(spec);
+  const canvas = document.getElementById('techChart' + d.suffix);
+  if (canvas) {
+    drawTechChart('macd', canvas, { zoomed: false });
+    attachTechInteractions(canvas, 'macd', false);
+  }
+  const ro = document.getElementById('techReadout' + d.suffix);
+  if (ro) ro.textContent = techReadout('macd', spec.endIdx - 1);
+  if (TECH_VIEW.zoomKey === 'macd') drawTechZoomChart();
+}
+
+function resetTechState() {
+  closeTechZoom();
+  TECH_CTX = null;
+  TECH_VIEW = { macdSide: null, hover: {}, zoomKey: null, lastTriggerKey: null };
+}
+
+function redrawTechCharts() {
+  if (!TECH_CTX || !TECH_CTX.specs) return;
+  TECH_CHART_KEYS.forEach(key => {
+    const spec = TECH_CTX.specs[key];
+    if (!spec) return;
+    const d = TECH_DEFS[key];
+    const canvas = document.getElementById('techChart' + d.suffix);
+    if (!canvas) return;
+    const hover = Number.isInteger(TECH_VIEW.hover[key]) ? TECH_VIEW.hover[key] : null;
+    drawTechChart(key, canvas, { zoomed: false, hoverIdx: hover });
+    const ro = document.getElementById('techReadout' + d.suffix);
+    if (ro) ro.textContent = techReadout(key, hover != null ? hover : spec.endIdx - 1);
+  });
+  if (TECH_VIEW.zoomKey) drawTechZoomChart();
+}
+
+document.addEventListener('keydown', function (ev) {
+  if (ev && ev.key === 'Escape' && TECH_VIEW && TECH_VIEW.zoomKey) closeTechZoom();
+});
+
 function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null, opts = {}) {
   const { name, code, data } = result;
+  const renderEpoch = ++_analysisRenderEpoch;
+  resetTechState();
 
   // 个股 8 形态 100% 来自 Python Canonical Core；离线（CSV）无 doc 时不做任何形态结论。
   const doc = pyPayload && pyPayload.doc ? pyPayload.doc : null;
@@ -2930,9 +4131,10 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
           <div style="height:4px;background:#1a2332;border-radius:2px;"><div style="height:100%;width:${macdDiv.bottomDivergence}%;background:#e74c3c;border-radius:2px;"></div></div>
         ` : ''}
         ${macdDiv.topDivergence === 0 && macdDiv.bottomDivergence === 0 ? '<div style="font-size:12px;color:#556677;">未检测到明显背离</div>' : ''}
-        ${(macdDiv.topPoints || []).length ? `<div style="font-size:10px;color:#8899aa;margin-top:6px;line-height:1.5;">顶背离点：${macdDiv.topPoints.map(pt => `${(data[pt.idx] && data[pt.idx].date || '').slice(0,10)} 价${Number(pt.price).toFixed(2)} DIF${Number(pt.dif).toFixed(2)} MACD${Number(pt.macd).toFixed(2)}`).join('；')}</div>` : ''}
-        ${(macdDiv.bottomPoints || []).length ? `<div style="font-size:10px;color:#8899aa;margin-top:4px;line-height:1.5;">底背离点：${macdDiv.bottomPoints.map(pt => `${(data[pt.idx] && data[pt.idx].date || '').slice(0,10)} 价${Number(pt.price).toFixed(2)} DIF${Number(pt.dif).toFixed(2)} MACD${Number(pt.macd).toFixed(2)}`).join('；')}</div>` : ''}
+        ${(macdDiv.topPoints || []).length ? `<div style="font-size:10px;color:#8899aa;margin-top:6px;line-height:1.5;">顶背离点：${macdDiv.topPoints.map(pt => `${(data[pt.idx] && data[pt.idx].date || '').slice(0,10)} 价${_techFmt(pt.price, 2)} DIF${_techFmt(pt.dif, 2)} MACD${_techFmt(pt.macd, 2)}`).join('；')}</div>` : ''}
+        ${(macdDiv.bottomPoints || []).length ? `<div style="font-size:10px;color:#8899aa;margin-top:4px;line-height:1.5;">底背离点：${macdDiv.bottomPoints.map(pt => `${(data[pt.idx] && data[pt.idx].date || '').slice(0,10)} 价${_techFmt(pt.price, 2)} DIF${_techFmt(pt.dif, 2)} MACD${_techFmt(pt.macd, 2)}`).join('；')}</div>` : ''}
         ${macdDiv.detail ? `<div style="font-size:11px;color:#8899aa;margin-top:8px;line-height:1.5;">${macdDiv.detail}</div>` : ''}
+        ${techChartShell('macd')}
       </div>
       <div style="background:#0f1419;border-radius:8px;padding:12px;border:1px solid #2a3441;">
         <div style="font-size:13px;font-weight:600;color:#f0f0f0;margin-bottom:8px;">量价背离（技术辅助）</div>
@@ -2943,6 +4145,7 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
         ${volDiv.topVolumeDivergence === 0 && volDiv.bottomVolumeDivergence === 0 && volDiv.volumeStagnation === 0 && volDiv.shrinkStop === 0 ? '<div style="font-size:12px;color:#556677;">量价关系正常</div>' : ''}
         <div style="font-size:10px;color:#8899aa;margin-top:6px;">观察日 ${last.date.slice(0,10)} · 5日均量/20日均量 ${(vol.v20 ? vol.v5 / vol.v20 : 0).toFixed(2)}</div>
         ${volDiv.detail ? `<div style="font-size:11px;color:#8899aa;margin-top:8px;line-height:1.5;">${volDiv.detail}</div>` : ''}
+        ${techChartShell('vol')}
       </div>
       <div style="background:#0f1419;border-radius:8px;padding:12px;border:1px solid #2a3441;">
         <div style="font-size:13px;font-weight:600;color:#f0f0f0;margin-bottom:8px;">确认判定（Python Core · 与顶部同源）</div>
@@ -2975,6 +4178,7 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
         </div>
         <div style="font-size:12px;font-weight:600;color:${rsiKdj.score>0?'#e74c3c':rsiKdj.score<0?'#2ecc71':'#8899aa'};margin-top:8px;">${rsiKdj.signal}</div>
         <div style="font-size:11px;color:#8899aa;margin-top:6px;line-height:1.5;">${rsiKdj.detail}</div>
+        ${techChartShell('rsi')}
       </div>
 
       <!-- 布林带 -->
@@ -2994,6 +4198,7 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
         </div>
         <div style="font-size:12px;font-weight:600;color:${bollinger.score>0?'#e74c3c':bollinger.score<0?'#2ecc71':'#f39c12'};margin-top:6px;">${bollinger.signal}</div>
         <div style="font-size:11px;color:#8899aa;margin-top:4px;line-height:1.5;">带宽${bollinger.width}%（历史${bollinger.widthPercentile}%分位）${bollinger.isSqueeze?' ⚠️收口':''}</div>
+        ${techChartShell('boll')}
       </div>
 
       <!-- 相对强度（美股隐藏：依赖大盘） -->
@@ -3259,6 +4464,7 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
   setTimeout(() => {
     // 50ms 内若又开始了一次分析（如 ?code= 链接的两处自动分析、连点快捷代码），结果区已被替换、画布已不在：
     // 跳过这次过期的绘制，由新的结果自己画（FIR-41 第 6 项测试在慢速设备上发现）
+    if (renderEpoch !== _analysisRenderEpoch) return;
     const cf = document.getElementById('chartFull'), c6 = document.getElementById('chart60');
     if (!cf || !c6) return;
     // 选定态：默认主导形态；点其他形态卡片或背离点后，清单与放大范围跟随所选
@@ -3274,6 +4480,17 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
       dominantDir: dominant ? dominant.type : null,
     };
     applySelection(true);
+    // FIR-53：四张技术辅助小图复用同一份 data / Core 指标序列 / 四项检测结果；不发起额外行情请求
+    // 回测标识来自本次分析请求，不依赖截止日后行情取数是否成功
+    const techBacktestDate = (opts && opts.backtestDate) || (backtestInfo ? backtestInfo.date : null);
+    TECH_CTX = {
+      data, ind, macdDiv, volDiv, rsiKdj, bollinger, vol, code, name,
+      backtestDate: techBacktestDate,
+      lastDate: last.date
+    };
+    TECH_VIEW.macdSide = divMarks.groups.top.points.length ? 'top' : (divMarks.groups.bottom.points.length ? 'bottom' : null);
+    TECH_VIEW.hover = {};
+    drawTechCharts();
   }, 50);
 }
 
@@ -3298,17 +4515,23 @@ function buildDivergenceMarkers(macdDiv, data) {
     groups: { top: { points: [], segments: [] }, bottom: { points: [], segments: [] } },
   };
   const dateAt = idx => (data && data[idx] && data[idx].date) || '';
-  const _pushDiv = (pts, top) => {
+  const _pushDiv = (pts, top, sourceMarks) => {
     if (!pts || pts.length < 2) return;
     const side = top ? 'top' : 'bottom';
     const [a, b] = pts;
-    // 背离条件与 detectMACDDivergence 完全一致：价格创新高/新低，但 DIF 或 MACD 柱未跟随。
-    const difNoNew = top ? (b.dif < a.dif) : (b.dif > a.dif);      // true = 未创新高/新低
-    const macdNoNew = top ? (b.macd < a.macd) : (b.macd > a.macd);
-    const marks = [];
-    if (difNoNew) marks.push('dif');
-    if (macdNoNew) marks.push('macd');
-    if (!marks.length) marks.push('dif');   // 理论上不会发生；兜底仍落在 DIF，避免无标记
+    const validPair = (u, v) => _isNum(u) && _isNum(v);
+    // 优先复用 detectMACDDivergence 记录的生效指标；手工构造的测试点位才按同一规则回退推导。
+    let marks = Array.isArray(sourceMarks) ? sourceMarks.slice() : (() => {
+      const marksFallback = [];
+      const difNoNew = validPair(a.dif, b.dif) && (top ? b.dif < a.dif : b.dif > a.dif);
+      const macdNoNew = validPair(a.macd, b.macd) && (top ? b.macd < a.macd : b.macd > a.macd);
+      if (difNoNew) marksFallback.push('dif');
+      if (macdNoNew) marksFallback.push('macd');
+      return marksFallback;
+    })();
+    // 两端均有效的指标才能成为图表/详情中的背离来源；缺值不用 0 参与比较，也不在图上冒充证据。
+    marks = marks.filter(m => m === 'dif' ? validPair(a.dif, b.dif) : (m === 'macd' ? validPair(a.macd, b.macd) : false));
+    if (!marks.length) return;
     const lagged = marks.map(m => m === 'dif' ? 'DIF' : 'MACD柱').join('、');
     pts.forEach((p, i) => {
       const pt = {
@@ -3335,8 +4558,8 @@ function buildDivergenceMarkers(macdDiv, data) {
     out.segments.push(seg);
     out.groups[side].segments.push(seg);
   };
-  _pushDiv(macdDiv && macdDiv.topPoints, true);
-  _pushDiv(macdDiv && macdDiv.bottomPoints, false);
+  _pushDiv(macdDiv && macdDiv.topPoints, true, macdDiv && macdDiv.topMarks);
+  _pushDiv(macdDiv && macdDiv.bottomPoints, false, macdDiv && macdDiv.bottomMarks);
   return out;
 }
 
@@ -3360,8 +4583,8 @@ function _pointDetailHtml(pt) {
     `<div class="t">${pt.label || pt.short || ''}${aux ? '<span class="aux">技术辅助</span>' : ''}</div>`,
     `<div>日期：<b>${pt.date || '—'}</b>　价格：<b>${Number(pt.price).toFixed(2)}</b></div>`
   ];
-  if (aux && pt.dif != null) {
-    rows.push(`<div>当日 DIF：<b>${Number(pt.dif).toFixed(4)}</b>${pt.macd != null ? `　MACD柱：<b>${Number(pt.macd).toFixed(4)}</b>` : ''}</div>`);
+  if (aux) {
+    rows.push(`<div>当日 DIF：<b>${_techFmt(pt.dif, 4)}</b>　MACD柱：<b>${_techFmt(pt.macd, 4)}</b></div>`);
   }
   if (pt.desc) rows.push(`<div style="color:#8899aa;margin-top:4px;">${pt.desc}</div>`);
   return rows.join('');
@@ -4767,6 +5990,7 @@ window.addEventListener('resize', () => {
   // 按当前视图范围重画（保留缩放与高亮），不再只是空处理
   redrawChart('chartFull');
   redrawChart('chart60');
+  redrawTechCharts();
 });
 </script>
 </body>

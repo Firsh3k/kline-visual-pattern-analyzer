@@ -124,8 +124,15 @@ function annotate(title, err) {
       await test('选中背离 → 放大 → 回到全图：仍保留背离选中与主导形态价位', async () => {
         current = '背离放大回全图';
         await page.goto(base + '?code=002959');
-        await page.waitForFunction(() => document.querySelector('#chart60, canvas') && /002959/.test(document.body.innerText), null, { timeout: 15000 });
-        await page.waitForTimeout(800);
+        // 等主图就绪且渲染 epoch 稳定，避开 ?code= 第二次自动分析的 loading 替换窗口
+        await page.waitForFunction(() => {
+          const cf = document.getElementById('chartFull'), c6 = document.getElementById('chart60');
+          const ok = !!(cf && cf.__ctx && cf.__view && c6 && c6.__ctx && c6.__view);
+          const epoch = (typeof _analysisRenderEpoch === 'undefined') ? 0 : _analysisRenderEpoch;
+          if (!ok) { window.__fir41Settled = null; return false; }
+          if (!window.__fir41Settled || window.__fir41Settled.epoch !== epoch) { window.__fir41Settled = { epoch, since: Date.now() }; return false; }
+          return Date.now() - window.__fir41Settled.since >= 900;
+        }, null, { timeout: 30000, polling: 100 });
         const result = await page.evaluate(() => {
           const ok = selectDivergence('bottom');
           applySelection(true);

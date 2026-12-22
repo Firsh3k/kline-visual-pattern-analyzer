@@ -1773,14 +1773,32 @@ function detectRSIKDJ(data, ind) {
       kdjGolden: false, kdjDeath: false, rsiOverbought: false, rsiOversold: false,
       bottomSignal: false, topSignal: false, signal: '数据不足（需14日）', score: 0,
       detail: 'K线数据不足14个交易日，RSI/KDJ指标无法计算',
-      insufficient: true,
+      insufficient: true, missing: false,
       observeIdx: null, prevIdx: null, prevRsi: null,
       rsiCross: null, rsiEvent: null, kdjCross: null
     };
   }
-  const rsi = ind.rsi[last];
-  const k = ind.kdj_k[last], d = ind.kdj_d[last], j = ind.kdj_j[last];
-  const prevK = ind.kdj_k[last-1] || k, prevD = ind.kdj_d[last-1] || d;
+  const isFin = v => typeof v === 'number' && Number.isFinite(v);
+  const rsiSeries = ind && Array.isArray(ind.rsi) ? ind.rsi : [];
+  const kSeries = ind && Array.isArray(ind.kdj_k) ? ind.kdj_k : [];
+  const dSeries = ind && Array.isArray(ind.kdj_d) ? ind.kdj_d : [];
+  const jSeries = ind && Array.isArray(ind.kdj_j) ? ind.kdj_j : [];
+  const rsi = rsiSeries[last];
+  const k = kSeries[last], d = dSeries[last], j = jSeries[last];
+  if (![rsi, k, d, j].every(isFin)) {
+    return {
+      rsi: '—', k: '—', d: '—', j: '—',
+      kdjGolden: false, kdjDeath: false, rsiOverbought: false, rsiOversold: false,
+      bottomSignal: false, topSignal: false, signal: '指标缺失（观察）', score: 0,
+      detail: 'RSI/KDJ 指标序列缺失（末根缺值），仅显示日K线',
+      insufficient: false, missing: true,
+      observeIdx: last, prevIdx: null, prevRsi: null,
+      rsiCross: null, rsiEvent: null, kdjCross: null
+    };
+  }
+  const prevRsi = isFin(rsiSeries[last-1]) ? rsiSeries[last-1] : null;
+  const prevK = isFin(kSeries[last-1]) ? kSeries[last-1] : k;
+  const prevD = isFin(dSeries[last-1]) ? dSeries[last-1] : d;
   
   // KDJ金叉/死叉
   const kdjGolden = prevK <= prevD && k > d;
@@ -1789,8 +1807,8 @@ function detectRSIKDJ(data, ind) {
   // RSI超买超卖
   const rsiOverbought = rsi > 70;
   const rsiOversold = rsi < 30;
-  const rsiUpFromOversold = ind.rsi[last-1] < 30 && rsi >= 30;
-  const rsiDownFromOverbought = ind.rsi[last-1] > 70 && rsi <= 70;
+  const rsiUpFromOversold = prevRsi != null && prevRsi < 30 && rsi >= 30;
+  const rsiDownFromOverbought = prevRsi != null && prevRsi > 70 && rsi <= 70;
   
   // 辅助指标只描述当下状态，不输出买卖指令，也不改变主导形态。
   const bottomSignal = (rsiOversold || rsiUpFromOversold) && (kdjGolden || k < 30);
@@ -1808,7 +1826,8 @@ function detectRSIKDJ(data, ind) {
     bottomSignal, topSignal, signal, score: 0,
     detail: `RSI=${rsi.toFixed(1)} K=${k.toFixed(1)} D=${d.toFixed(1)}${kdjGolden?' KDJ金叉':''}${kdjDeath?' KDJ死叉':''}${rsiOverbought?' RSI超买':''}${rsiOversold?' RSI超卖':''}`,
     // FIR-53：判定使用的观察日、前一日及事件类型，供技术辅助图表标注（不改变结论/分值）
-    observeIdx: last, prevIdx: last - 1, prevRsi: ind.rsi[last - 1],
+    missing: false,
+    observeIdx: last, prevIdx: last - 1, prevRsi,
     rsiCross: rsiUpFromOversold ? 'up30' : (rsiDownFromOverbought ? 'down70' : null),
     rsiEvent: rsiOversold ? 'oversold' : (rsiOverbought ? 'overbought' : (rsiUpFromOversold ? 'upFromOversold' : (rsiDownFromOverbought ? 'downFromOverbought' : null))),
     kdjCross: kdjGolden ? 'golden' : (kdjDeath ? 'death' : null)
@@ -1824,26 +1843,43 @@ function detectBollinger(data, ind) {
       up: '--', low: '--', mid: '--', width: '--', widthPercentile: '--', isSqueeze: false,
       score: 0, signal: '数据不足（需20日）',
       detail: 'K线数据不足20个交易日，布林带指标无法计算',
-      insufficient: true,
+      insufficient: true, missing: false,
       observeIdx: null, lookbackStart: null, widthThreshold: null, squeezeZone: null
     };
   }
+  const isFin = v => typeof v === 'number' && Number.isFinite(v);
   const curPrice = data[last].close;
-  const up = ind.boll_up[last], low = ind.boll_low[last], mid = ind.boll_mid[last];
-  const width = ind.boll_width[last];
-  
+  const up = ind && Array.isArray(ind.boll_up) ? ind.boll_up[last] : null;
+  const low = ind && Array.isArray(ind.boll_low) ? ind.boll_low[last] : null;
+  const mid = ind && Array.isArray(ind.boll_mid) ? ind.boll_mid[last] : null;
+  const width = ind && Array.isArray(ind.boll_width) ? ind.boll_width[last] : null;
+  if (![up, low, mid, width].every(isFin)) {
+    return {
+      up: '—', low: '—', mid: '—', width: '—', widthPercentile: '—', isSqueeze: false,
+      breakUp: false, breakDown: false, squeezeBreakUp: false, squeezeBreakDown: false,
+      score: 0, signal: '指标缺失（观察）',
+      detail: '布林带指标序列缺失（末根缺值），仅显示日K线',
+      insufficient: false, missing: true,
+      observeIdx: last, lookbackStart: null, widthThreshold: null, squeezeZone: null
+    };
+  }
   // 计算6个月内布林带宽度百分位
   const lookbackStart = Math.max(0, n-120);
-  const widths = ind.boll_width.slice(lookbackStart);
+  const widths = ind.boll_width.slice(lookbackStart).filter(isFin);
   const sortedWidths = [...widths].sort((a,b) => a-b);
   const widthPercentile = sortedWidths.findIndex(w => w >= width) / sortedWidths.length * 100;
   const isSqueeze = widthPercentile < 25; // 收口：宽度在历史25%分位以下
-  // FIR-53：收口区段仅从现有 boll_width 序列回溯连续低于25%分位阈值的交易日，不改变收口口径
+  // FIR-53：收口区段沿用结论的严格 <25% 分位判定（等于临界分位不算），回溯连续交易日
   let widthThreshold = null, squeezeZone = null;
   if (isSqueeze) {
     widthThreshold = sortedWidths[Math.min(sortedWidths.length - 1, Math.floor(sortedWidths.length * 0.25))];
+    const pctOf = w => sortedWidths.findIndex(x => x >= w) / sortedWidths.length * 100;
     let s = last;
-    while (s > lookbackStart && typeof ind.boll_width[s - 1] === 'number' && ind.boll_width[s - 1] <= widthThreshold) s--;
+    while (s > lookbackStart) {
+      const pw = ind.boll_width[s - 1];
+      if (!isFin(pw) || !(pctOf(pw) < 25)) break;
+      s--;
+    }
     squeezeZone = { startIdx: s, endIdx: last };
   }
   
@@ -1872,6 +1908,7 @@ function detectBollinger(data, ind) {
     signal, score,
     detail: `上轨${up.toFixed(2)} 中轨${mid.toFixed(2)} 下轨${low.toFixed(2)} 带宽${width.toFixed(2)}%（历史${widthPercentile.toFixed(0)}%分位）${isSqueeze?' 收口':''}`,
     // FIR-53：观察日、120日分位窗口、收口区段与分位阈值，供技术辅助图表标注
+    missing: false,
     observeIdx: last, lookbackStart, widthThreshold, squeezeZone
   };
 }
@@ -2455,7 +2492,7 @@ async function doAnalyze() {
     }
 
     if (mySeq !== _analyzeSeq) return; // 渲染前最后一道闸：大盘请求期间也可能已切换
-    renderAnalysis(result, marketEnv, backtestInfo, { doc, isUS });
+    renderAnalysis(result, marketEnv, backtestInfo, { doc, isUS }, { backtestDate: (isBacktest && backtestDate) ? doc.as_of : null });
   } catch (e) {
     if (mySeq !== _analyzeSeq) return; // 旧请求的异常不得覆盖当前页面
     area.innerHTML = `<div class="error-msg">数据获取失败：${e.message}。请检查代码是否正确，或稍后重试。</div>`;
@@ -2638,19 +2675,21 @@ function buildTechRsiSpec(ctx) {
   const rk = rsiKdj || {};
   const insufficient = !!rk.insufficient || n < 14;
   const range = techWindowRange(n, insufficient ? [] : [last, last - 1]);
-  const missingRsi = !_techHasValid(ind.rsi, range.startIdx, range.endIdx);
+  const missingRsi = !_techHasValid(ind.rsi, range.startIdx, range.endIdx) || (n > 0 && !_techIsNum(ind.rsi && ind.rsi[last]));
   const missingKdj = !_techHasValid(ind.kdj_k, range.startIdx, range.endIdx)
     || !_techHasValid(ind.kdj_d, range.startIdx, range.endIdx)
-    || !_techHasValid(ind.kdj_j, range.startIdx, range.endIdx);
+    || !_techHasValid(ind.kdj_j, range.startIdx, range.endIdx)
+    || (n > 0 && (!_techIsNum(ind.kdj_k && ind.kdj_k[last]) || !_techIsNum(ind.kdj_d && ind.kdj_d[last]) || !_techIsNum(ind.kdj_j && ind.kdj_j[last])));
+  const missing = !insufficient && (missingRsi || missingKdj || !!rk.missing);
   let status = '';
   if (!n) status = '暂无K线数据。';
   else if (insufficient) status = '历史不足 14 根，RSI/KDJ 指标无法计算。';
-  else if (missingRsi || missingKdj) status = 'RSI/KDJ 指标序列缺失，仅显示日K线。';
+  else if (missing) status = 'RSI/KDJ 指标序列缺失（末根缺值），仅显示日K线。';
   return {
     key: 'rsi', suffix: 'Rsi', chart: TECH_DEFS.rsi.chart,
     data, ind, n, startIdx: range.startIdx, endIdx: range.endIdx, defaultStart: range.defaultStart,
     expanded: range.expanded, lastDate: n ? data[last].date : '', isBacktest: !!ctx.backtestDate,
-    rk, insufficient, missingRsi, missingKdj, missing: insufficient || missingRsi || missingKdj,
+    rk, insufficient, missingRsi, missingKdj, missing,
     observeIdx: last, prevIdx: last - 1, status, focusIdx: last
   };
 }
@@ -2664,20 +2703,21 @@ function buildTechBollSpec(ctx) {
   const req = insufficient ? [] : [last];
   if (rawZone) req.push(rawZone.startIdx);
   const range = techWindowRange(n, req);
-  const missing = insufficient
+  const lastSeriesOk = ['boll_up', 'boll_mid', 'boll_low', 'boll_width'].every(k => _techIsNum(ind[k] && ind[k][last]));
+  const missing = !insufficient && (!!bl.missing || !lastSeriesOk
     || !_techHasValid(ind.boll_up, range.startIdx, range.endIdx)
     || !_techHasValid(ind.boll_mid, range.startIdx, range.endIdx)
-    || !_techHasValid(ind.boll_low, range.startIdx, range.endIdx);
+    || !_techHasValid(ind.boll_low, range.startIdx, range.endIdx));
   let status = '';
   if (!n) status = '暂无K线数据。';
   else if (insufficient) status = '历史不足 20 根，布林带指标无法计算。';
-  else if (missing) status = '布林带指标序列缺失，仅显示日K线。';
+  else if (missing) status = '布林带指标序列缺失（末根缺值），仅显示日K线。';
   return {
     key: 'boll', suffix: 'Boll', chart: TECH_DEFS.boll.chart,
     data, ind, n, startIdx: range.startIdx, endIdx: range.endIdx, defaultStart: range.defaultStart,
     expanded: range.expanded, lastDate: n ? data[last].date : '', isBacktest: !!ctx.backtestDate,
     bl, insufficient, missing,
-    squeezeZone: (!insufficient && rawZone) ? { startIdx: Math.max(range.startIdx, rawZone.startIdx), endIdx: last } : null,
+    squeezeZone: (!insufficient && !missing && rawZone) ? { startIdx: Math.max(range.startIdx, rawZone.startIdx), endIdx: last } : null,
     observeIdx: last, status, focusIdx: last
   };
 }
@@ -3354,8 +3394,11 @@ function techIdxFromEvent(canvas, ev) {
   if (ev && typeof ev.clientX === 'number') cx = ev.clientX;
   else if (ev && ev.touches && ev.touches[0]) cx = ev.touches[0].clientX;
   if (cx == null) return null;
-  const rect = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { left: 0 };
-  const x = cx - (rect.left || 0);
+  const rect = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { left: 0, width: t.W };
+  // CSS 显示宽度可能小于绘图最小宽度（如 205px 卡片，画布按 220px 绘制），触点需按比例换算到绘图坐标
+  const shownW = rect && rect.width > 0 ? rect.width : t.W;
+  const scale = shownW > 0 ? t.W / shownW : 1;
+  const x = (cx - (rect.left || 0)) * scale;
   const count = t.endIdx - t.startIdx;
   if (count <= 0 || t.plotW <= 0) return null;
   let local = Math.floor((x - t.padL) / (t.plotW / count));
@@ -4423,9 +4466,11 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
     };
     applySelection(true);
     // FIR-53：四张技术辅助小图复用同一份 data / Core 指标序列 / 四项检测结果；不发起额外行情请求
+    // 回测标识来自本次分析请求，不依赖截止日后行情取数是否成功
+    const techBacktestDate = (opts && opts.backtestDate) || (backtestInfo ? backtestInfo.date : null);
     TECH_CTX = {
       data, ind, macdDiv, volDiv, rsiKdj, bollinger, vol, code, name,
-      backtestDate: backtestInfo ? backtestInfo.date : null,
+      backtestDate: techBacktestDate,
       lastDate: last.date
     };
     TECH_VIEW.macdSide = divMarks.groups.top.points.length ? 'top' : (divMarks.groups.bottom.points.length ? 'bottom' : null);

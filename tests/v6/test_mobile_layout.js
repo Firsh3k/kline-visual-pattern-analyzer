@@ -274,6 +274,46 @@ function annotate(title, err) {
         assert.strictEqual(back.bodyOverflow, '', '关闭放大后应恢复页面滚动');
         assert.strictEqual(back.zoomDisplay, 'none');
       });
+      if (w === 390) {
+        await test('FIR-53 个股页入口：末根 RSI/KDJ/BOLL 缺值不阻断分析页，保留日K与缺失说明', async () => {
+          current = 'FIR-53 缺值个股页入口';
+          const bad = JSON.parse(JSON.stringify(DOCS.base_002436));
+          const series = bad.core.indicators.series;
+          const last = series.rsi.length - 1;
+          ['rsi', 'kdj_k', 'kdj_d', 'kdj_j', 'boll_up', 'boll_mid', 'boll_low', 'boll_width'].forEach((k) => { series[k][last] = null; });
+          const routePattern = '**/api/analyze/002436*';
+          await page.route(routePattern, (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(bad) }));
+          try {
+            await page.goto(base + '?code=002436');
+            await page.waitForFunction(() => {
+              const r = document.getElementById('techChartRsi'), b = document.getElementById('techChartBoll');
+              const sr = document.getElementById('techStatusRsi'), sb = document.getElementById('techStatusBoll');
+              return !!(r && r.__tech && r.__tech.W > 0 && b && b.__tech && b.__tech.W > 0
+                && sr && /RSI\/KDJ 指标序列缺失/.test(sr.textContent || '')
+                && sb && /布林带指标序列缺失/.test(sb.textContent || ''));
+            }, null, { timeout: 30000, polling: 100 });
+            const res = await page.evaluate(() => {
+              const area = document.getElementById('resultArea');
+              const rc = document.getElementById('techChartRsi'), bc = document.getElementById('techChartBoll');
+              return {
+                body: area ? area.innerText : '',
+                error: /数据获取失败/.test(area ? area.innerText : ''),
+                rsiEnd: rc.__tech.endIdx, rsiStart: rc.__tech.startIdx,
+                bollEnd: bc.__tech.endIdx, bollStart: bc.__tech.startIdx,
+                rsiLabels: rc.__tech.labels.map((l) => l.text),
+                bollLabels: bc.__tech.labels.map((l) => l.text),
+              };
+            });
+            assert.ok(!res.error, '缺值不应导致数据获取失败页面');
+            assert.ok(res.body.includes('指标缺失（观察）'), '结论区应说明指标缺失');
+            assert.ok(res.rsiEnd > res.rsiStart && res.bollEnd > res.bollStart, '缺值后仍应绘出日K窗口');
+            assert.ok(!res.rsiLabels.some((x) => /RSI上穿|KDJ金叉/.test(x)), '缺值不应残留事件标注');
+            assert.ok(!res.bollLabels.some((x) => /收窄/.test(x)), '缺值不应残留收口高亮标签');
+          } finally {
+            await page.unroute(routePattern);
+          }
+        });
+      }
       await test('自选股混合清单标签同时渲染 A 股与美股', async () => {
         current = '自选股标签';
         await page.evaluate(() => switchTab('watchlist'));

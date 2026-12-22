@@ -44,7 +44,7 @@ async function render(doc, opts = {}) {
   const d = opts.doc || doc;
   const data = opts.data || p.x.docToV4Data(d);
   p.x.renderAnalysis({ name: (d && d.name) || (opts.offlineName || '测试'), code: (d && d.code) || '000001', data }, null,
-    opts.backtestInfo || null, d ? { doc: d } : null);
+    opts.backtestInfo || null, d ? { doc: d } : null, opts.renderOpts || undefined);
   // 必须在 200ms 健康检查（测试未桩 fetch 会覆盖结果区）前抓住本次渲染的 HTML
   const renderedHtml = String(p.sandbox.document.getElementById('resultArea').innerHTML);
   for (const fn of p.timeouts.splice(0)) await fn();
@@ -384,6 +384,89 @@ function assertInside(t, tag) {
     const r4 = await render(badVol);
     assert.ok(tech(r4.p, 'vol').status.textContent.includes('均量数据缺失'), tech(r4.p, 'vol').status.textContent);
     assert.ok(tech(r4.p, 'vol').canvas.__tech, '缺均量线仍应绘出成交量柱');
+  });
+
+  await test('缺值保护：RSI/KDJ/BOLL 末根任一字段为 null，结论生成不抛错且保留日K与缺失说明', async () => {
+    for (const field of ['rsi', 'kdj_k', 'kdj_d', 'kdj_j']) {
+      const bad = clone(DOCS.rsi_002594_asof_20260914);
+      const series = bad.core.indicators.series;
+      series[field][series[field].length - 1] = null;
+      const { p, data } = await render(bad);
+      const ind = p.x.coreIndicatorsFromDoc(bad);
+      const rk = p.x.detectRSIKDJ(data, ind);
+      assert.strictEqual(rk.missing, true, `${field} 缺值应标记 missing`);
+      assert.strictEqual(rk.rsi, '—');
+      const st = tech(p, 'rsi');
+      assert.ok(st.status.textContent.includes('RSI/KDJ 指标序列缺失'), `${field}: ${st.status.textContent}`);
+      assert.ok(st.canvas.__tech && st.canvas.__tech.W > 0, `${field} 缺值仍应绘出日K`);
+      assert.ok(!String(p.sandbox.document.getElementById('resultArea').innerHTML).includes('NaN'), `${field} 不应渲染 NaN`);
+    }
+    for (const field of ['boll_up', 'boll_mid', 'boll_low', 'boll_width']) {
+      const bad = clone(DOCS.base_002436);
+      const series = bad.core.indicators.series;
+      series[field][series[field].length - 1] = null;
+      const { p, data } = await render(bad);
+      const ind = p.x.coreIndicatorsFromDoc(bad);
+      const bl = p.x.detectBollinger(data, ind);
+      assert.strictEqual(bl.missing, true, `${field} 缺值应标记 missing`);
+      assert.strictEqual(bl.low, '—');
+      const st = tech(p, 'boll');
+      assert.ok(st.status.textContent.includes('布林带指标序列缺失'), `${field}: ${st.status.textContent}`);
+      assert.ok(st.canvas.__tech && st.canvas.__tech.W > 0, `${field} 缺值仍应绘出日K`);
+      assert.strictEqual(st.canvas.__tech.squeezeZone, undefined, '缺值不得残留收口高亮');
+      assert.ok(!String(p.sandbox.document.getElementById('resultArea').innerHTML).includes('NaN'), `${field} 不应渲染 NaN`);
+    }
+  });
+
+  await test('窄卡片触点坐标：205px 显示宽 / 220px 绘图宽时，点击首尾 K 线日期与 OHLC 正确', async () => {
+    const { p, data } = await render(DOCS.hs_002959);
+    const c = tech(p, 'macd').canvas;
+    c.getBoundingClientRect = () => ({ width: 205, height: 212, left: 0, top: 0 });
+    p.x.redrawTechCharts();
+    const t = c.__tech;
+    assert.strictEqual(t.W, 220, '卡片 205px 时画布按最小 220px 绘制');
+    assert.strictEqual(t.endIdx, 250);
+    assert.strictEqual(data[t.endIdx - 1].date, '2026-12-10');
+    const check = (idx) => {
+      const cur = c.__tech;
+      const internalX = cur.padL + (idx - cur.startIdx + 0.5) * cur.plotW / (cur.endIdx - cur.startIdx);
+      const clientX = internalX * 205 / cur.W;
+      c.onclick({ clientX });
+      const ro = tech(p, 'macd').readout.textContent;
+      p.x.closeTechZoom();
+      const d = data[idx];
+      const head = `${d.date} 开${d.open.toFixed(2)} 高${d.high.toFixed(2)} 低${d.low.toFixed(2)} 收${d.close.toFixed(2)}`;
+      assert.ok(ro.startsWith(head), `第 ${idx} 根读数应为 ${head}，实际 ${ro}`);
+    };
+    check(t.startIdx);
+    check(t.endIdx - 1);
+  });
+
+  await test('BOLL 收口区段严格 <25% 分位：恰好等于 25% 分位的前一日不高亮', async () => {
+    const pre = await render(DOCS.base_002436);
+    const n = 20;
+    const data = Array.from({ length: n }, (_, i) => ({ date: `2026-01-${String(i + 1).padStart(2, '0')}`, open: 10, high: 11, low: 9, close: 10, volume: 100 }));
+    // 排序后 [1,2,3,4,6,10,12..25]：末日 6 为 20% 分位（收口），前一日 10 恰好 25% 分位（不属于 <25%）
+    const widths = [1, 2, 3, 4, ...Array.from({ length: 14 }, (_, i) => 12 + i), 10, 6];
+    assert.strictEqual(widths.length, n);
+    const ind = { boll_up: Array(n).fill(11), boll_mid: Array(n).fill(10), boll_low: Array(n).fill(9), boll_width: widths };
+    const bl = pre.p.x.detectBollinger(data, ind);
+    assert.strictEqual(bl.isSqueeze, true);
+    assert.strictEqual(bl.widthPercentile, '20');
+    assert.strictEqual(bl.widthThreshold, 10);
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(bl.squeezeZone)), { startIdx: 19, endIdx: 19 }, '等于 25% 分位的前一日不得纳入收口区段');
+  });
+
+  await test('回测取数失败（backtestInfo 为空）时，四图标题仍保留本次请求的回测截止日', async () => {
+    const doc = DOCS.bt_002436_asof_20260930;
+    const { p, data } = await render(doc, { renderOpts: { backtestDate: doc.as_of } });
+    assert.strictEqual(data[data.length - 1].date, '2026-09-30');
+    for (const key of ['macd', 'vol', 'rsi', 'boll']) {
+      const t = tech(p, key);
+      assert.ok(t.title.textContent.includes('回测截止 2026-09-30'), `${key} 标题应保留回测标识：${t.title.textContent}`);
+      assert.strictEqual(t.canvas.__tech.endIdx, data.length);
+      assert.ok(p.x.techReadout(key, data.length - 1).startsWith('2026-09-30 '));
+    }
   });
 
   await test('320 / 390 / 桌面宽度：标签全部在画布内、不被右边缘截断', async () => {

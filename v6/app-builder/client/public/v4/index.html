@@ -1344,7 +1344,7 @@ const PATTERN_KNOWLEDGE = {
 function detectMACDDivergence(data, ind) {
   const n = data.length;
   const last = n - 1;
-  const result = { topDivergence: 0, bottomDivergence: 0, topPoints: [], bottomPoints: [], detail: '' };
+  const result = { topDivergence: 0, bottomDivergence: 0, topPoints: [], bottomPoints: [], topMarks: [], bottomMarks: [], detail: '' };
   if (n < 60) return result;
 
   // 找最近的两个显著高点（间隔至少10天）
@@ -1386,6 +1386,7 @@ function detectMACDDivergence(data, ind) {
       const strength = Math.min(100, Math.round((h2.price - h1.price) / h1.price * 500 + -difShift(h1.dif, h2.dif) * 30));
       result.topDivergence = Math.max(30, strength);
       result.topPoints = [h1, h2];
+      result.topMarks = [difTop ? 'dif' : null, macdTop ? 'macd' : null].filter(Boolean);
       result.detail = `顶背离：${h1.idx}高点${h1.price.toFixed(2)} → ${h2.idx}高点${h2.price.toFixed(2)}，价格新高但MACD未新高`;
     }
   }
@@ -1400,6 +1401,7 @@ function detectMACDDivergence(data, ind) {
       const strength = Math.min(100, Math.round((l1.price - l2.price) / l1.price * 500 + difShift(l1.dif, l2.dif) * 30));
       result.bottomDivergence = Math.max(30, strength);
       result.bottomPoints = [l1, l2];
+      result.bottomMarks = [difBottom ? 'dif' : null, macdBottom ? 'macd' : null].filter(Boolean);
       result.detail = result.detail || `底背离：${l1.idx}低点${l1.price.toFixed(2)} → ${l2.idx}低点${l2.price.toFixed(2)}，价格新低但MACD未新低`;
     }
   }
@@ -4129,8 +4131,8 @@ function renderAnalysis(result, marketEnv, backtestInfo = null, pyPayload = null
           <div style="height:4px;background:#1a2332;border-radius:2px;"><div style="height:100%;width:${macdDiv.bottomDivergence}%;background:#e74c3c;border-radius:2px;"></div></div>
         ` : ''}
         ${macdDiv.topDivergence === 0 && macdDiv.bottomDivergence === 0 ? '<div style="font-size:12px;color:#556677;">未检测到明显背离</div>' : ''}
-        ${(macdDiv.topPoints || []).length ? `<div style="font-size:10px;color:#8899aa;margin-top:6px;line-height:1.5;">顶背离点：${macdDiv.topPoints.map(pt => `${(data[pt.idx] && data[pt.idx].date || '').slice(0,10)} 价${Number(pt.price).toFixed(2)} DIF${Number(pt.dif).toFixed(2)} MACD${Number(pt.macd).toFixed(2)}`).join('；')}</div>` : ''}
-        ${(macdDiv.bottomPoints || []).length ? `<div style="font-size:10px;color:#8899aa;margin-top:4px;line-height:1.5;">底背离点：${macdDiv.bottomPoints.map(pt => `${(data[pt.idx] && data[pt.idx].date || '').slice(0,10)} 价${Number(pt.price).toFixed(2)} DIF${Number(pt.dif).toFixed(2)} MACD${Number(pt.macd).toFixed(2)}`).join('；')}</div>` : ''}
+        ${(macdDiv.topPoints || []).length ? `<div style="font-size:10px;color:#8899aa;margin-top:6px;line-height:1.5;">顶背离点：${macdDiv.topPoints.map(pt => `${(data[pt.idx] && data[pt.idx].date || '').slice(0,10)} 价${_techFmt(pt.price, 2)} DIF${_techFmt(pt.dif, 2)} MACD${_techFmt(pt.macd, 2)}`).join('；')}</div>` : ''}
+        ${(macdDiv.bottomPoints || []).length ? `<div style="font-size:10px;color:#8899aa;margin-top:4px;line-height:1.5;">底背离点：${macdDiv.bottomPoints.map(pt => `${(data[pt.idx] && data[pt.idx].date || '').slice(0,10)} 价${_techFmt(pt.price, 2)} DIF${_techFmt(pt.dif, 2)} MACD${_techFmt(pt.macd, 2)}`).join('；')}</div>` : ''}
         ${macdDiv.detail ? `<div style="font-size:11px;color:#8899aa;margin-top:8px;line-height:1.5;">${macdDiv.detail}</div>` : ''}
         ${techChartShell('macd')}
       </div>
@@ -4513,17 +4515,23 @@ function buildDivergenceMarkers(macdDiv, data) {
     groups: { top: { points: [], segments: [] }, bottom: { points: [], segments: [] } },
   };
   const dateAt = idx => (data && data[idx] && data[idx].date) || '';
-  const _pushDiv = (pts, top) => {
+  const _pushDiv = (pts, top, sourceMarks) => {
     if (!pts || pts.length < 2) return;
     const side = top ? 'top' : 'bottom';
     const [a, b] = pts;
-    // 背离条件与 detectMACDDivergence 完全一致：价格创新高/新低，但 DIF 或 MACD 柱未跟随。
-    const difNoNew = top ? (b.dif < a.dif) : (b.dif > a.dif);      // true = 未创新高/新低
-    const macdNoNew = top ? (b.macd < a.macd) : (b.macd > a.macd);
-    const marks = [];
-    if (difNoNew) marks.push('dif');
-    if (macdNoNew) marks.push('macd');
-    if (!marks.length) marks.push('dif');   // 理论上不会发生；兜底仍落在 DIF，避免无标记
+    const validPair = (u, v) => _isNum(u) && _isNum(v);
+    // 优先复用 detectMACDDivergence 记录的生效指标；手工构造的测试点位才按同一规则回退推导。
+    let marks = Array.isArray(sourceMarks) ? sourceMarks.slice() : (() => {
+      const marksFallback = [];
+      const difNoNew = validPair(a.dif, b.dif) && (top ? b.dif < a.dif : b.dif > a.dif);
+      const macdNoNew = validPair(a.macd, b.macd) && (top ? b.macd < a.macd : b.macd > a.macd);
+      if (difNoNew) marksFallback.push('dif');
+      if (macdNoNew) marksFallback.push('macd');
+      return marksFallback;
+    })();
+    // 两端均有效的指标才能成为图表/详情中的背离来源；缺值不用 0 参与比较，也不在图上冒充证据。
+    marks = marks.filter(m => m === 'dif' ? validPair(a.dif, b.dif) : (m === 'macd' ? validPair(a.macd, b.macd) : false));
+    if (!marks.length) return;
     const lagged = marks.map(m => m === 'dif' ? 'DIF' : 'MACD柱').join('、');
     pts.forEach((p, i) => {
       const pt = {
@@ -4550,8 +4558,8 @@ function buildDivergenceMarkers(macdDiv, data) {
     out.segments.push(seg);
     out.groups[side].segments.push(seg);
   };
-  _pushDiv(macdDiv && macdDiv.topPoints, true);
-  _pushDiv(macdDiv && macdDiv.bottomPoints, false);
+  _pushDiv(macdDiv && macdDiv.topPoints, true, macdDiv && macdDiv.topMarks);
+  _pushDiv(macdDiv && macdDiv.bottomPoints, false, macdDiv && macdDiv.bottomMarks);
   return out;
 }
 
@@ -4575,8 +4583,8 @@ function _pointDetailHtml(pt) {
     `<div class="t">${pt.label || pt.short || ''}${aux ? '<span class="aux">技术辅助</span>' : ''}</div>`,
     `<div>日期：<b>${pt.date || '—'}</b>　价格：<b>${Number(pt.price).toFixed(2)}</b></div>`
   ];
-  if (aux && pt.dif != null) {
-    rows.push(`<div>当日 DIF：<b>${Number(pt.dif).toFixed(4)}</b>${pt.macd != null ? `　MACD柱：<b>${Number(pt.macd).toFixed(4)}</b>` : ''}</div>`);
+  if (aux) {
+    rows.push(`<div>当日 DIF：<b>${_techFmt(pt.dif, 4)}</b>　MACD柱：<b>${_techFmt(pt.macd, 4)}</b></div>`);
   }
   if (pt.desc) rows.push(`<div style="color:#8899aa;margin-top:4px;">${pt.desc}</div>`);
   return rows.join('');

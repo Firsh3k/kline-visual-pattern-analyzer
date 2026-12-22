@@ -22,7 +22,7 @@ const EXPORTS = [
   'docToV4Data', 'renderAnalysis', 'coreIndicatorsFromDoc',
   'detectMACDDivergence', 'detectVolumeDivergence', 'detectRSIKDJ', 'detectBollinger',
   'buildDivergenceMarkers', 'buildTechSpecs', 'buildTechMacdSpec', 'drawTechChart',
-  'techReadout', 'openTechZoom', 'closeTechZoom', 'setTechMacdSide', 'redrawTechCharts'
+  'techReadout', 'openTechZoom', 'closeTechZoom', 'setTechMacdSide', 'redrawTechCharts', '_pointDetailHtml'
 ];
 const CANVAS_IDS = ['chartFull', 'chart60', 'techChartMacd', 'techChartVol', 'techChartRsi', 'techChartBoll', 'techZoomCanvas'];
 const SUFFIX = { macd: 'Macd', vol: 'Vol', rsi: 'Rsi', boll: 'Boll' };
@@ -499,6 +499,68 @@ function assertInside(t, tag) {
       assert.deepStrictEqual(JSON.parse(JSON.stringify(div.topPoints)), [], '顶背离缺值不应返回锚点');
     });
     assert.ok(mkTop(ind => { ind.macd[40] = 0.1; }).topDivergence > 0, '两端 MACD 柱有效背离仍可识别');
+  });
+
+  await test('MACD 背离展示：图表/卡片/详情复用生效指标，缺失显示 ——', async () => {
+    const pre = await render(DOCS.hs_002959);
+    const ind = pre.p.x.coreIndicatorsFromDoc(DOCS.hs_002959);
+    const baseDiv = pre.p.x.detectMACDDivergence(pre.data, ind);
+    const l1 = baseDiv.bottomPoints[0].idx, l2 = baseDiv.bottomPoints[1].idx;
+    const cardPointLine = html => {
+      const at = html.indexOf('底背离点：');
+      assert.ok(at >= 0, '卡片缺少底背离点说明');
+      return html.slice(at, html.indexOf('</div>', at));
+    };
+
+    // 场景一：第二个锚点 DIF 缺失，MACD 柱仍独立触发有效背离
+    const d1 = clone(DOCS.hs_002959);
+    d1.core.indicators.series.dif[l2] = null;
+    const r1 = await render(d1);
+    const div1 = r1.p.x.detectMACDDivergence(r1.data, r1.p.x.coreIndicatorsFromDoc(d1));
+    assert.ok(div1.bottomDivergence > 0, 'DIF 缺失但 MACD 柱有效时应保留底背离');
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(div1.bottomMarks)), ['macd'], '判定生效指标应只有 MACD 柱');
+    const dm1 = r1.p.x.buildDivergenceMarkers(div1, r1.data);
+    dm1.groups.bottom.points.forEach(pt => {
+      assert.deepStrictEqual(JSON.parse(JSON.stringify(pt.marks)), ['macd'], '图上只应把 MACD 柱标为背离来源');
+      assert.ok(pt.desc.includes('MACD柱未跟随') && !pt.desc.includes('DIF'), `说明不得提到缺失 DIF：${pt.desc}`);
+    });
+    const line1 = cardPointLine(r1.renderedHtml);
+    assert.ok(line1.includes('DIF—'), `卡片缺失 DIF 应显示 —：${line1}`);
+    assert.ok(!line1.includes('DIF0.00'), `卡片不得把缺失 DIF 显示为 0.00：${line1}`);
+    assert.ok(line1.includes(`MACD${ind.macd[l2].toFixed(2)}`), `卡片应展示生效 MACD 柱：${line1}`);
+    const l1Labels = labels(r1.p, 'macd');
+    assert.ok(l1Labels.includes(`MACD柱 ${ind.macd[l2].toFixed(2)}`), `图上应标 MACD 柱读数：${l1Labels.join(' | ')}`);
+    assert.ok(!l1Labels.some(x => x.startsWith('DIF ')), `图上不得标缺失 DIF：${l1Labels.join(' | ')}`);
+    const detail1 = r1.p.x._pointDetailHtml(dm1.groups.bottom.points[1]);
+    assert.ok(detail1.includes('当日 DIF：<b>—</b>'), `详情 DIF 缺失应显示 —：${detail1}`);
+    assert.ok(detail1.includes(`MACD柱：<b>${ind.macd[l2].toFixed(4)}</b>`), `详情应展示生效 MACD 柱：${detail1}`);
+    const ro1 = r1.p.x.techReadout('macd', l2);
+    assert.ok(ro1.includes('DIF —') && ro1.includes(`MACD柱 ${ind.macd[l2].toFixed(4)}`), `读数缺值应显示 —：${ro1}`);
+
+    // 场景二：第二个锚点 MACD 柱缺失，DIF 仍有效触发底背离
+    const d2 = clone(DOCS.hs_002959);
+    d2.core.indicators.series.macd[l2] = null;
+    const r2 = await render(d2);
+    const div2 = r2.p.x.detectMACDDivergence(r2.data, r2.p.x.coreIndicatorsFromDoc(d2));
+    assert.strictEqual(div2.bottomDivergence, 82, 'DIF 有效时正常底背离分值保持 82');
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(div2.bottomMarks)), ['dif'], '判定生效指标应只有 DIF');
+    const dm2 = r2.p.x.buildDivergenceMarkers(div2, r2.data);
+    dm2.groups.bottom.points.forEach(pt => {
+      assert.deepStrictEqual(JSON.parse(JSON.stringify(pt.marks)), ['dif'], '图上只应把 DIF 标为背离来源');
+      assert.ok(pt.desc.includes('DIF未跟随') && !pt.desc.includes('MACD柱'), `说明不得提到缺失 MACD 柱：${pt.desc}`);
+    });
+    const line2 = cardPointLine(r2.renderedHtml);
+    assert.ok(line2.includes(`DIF${ind.dif[l2].toFixed(2)}`), `卡片应展示生效 DIF：${line2}`);
+    assert.ok(line2.includes('MACD—'), `卡片缺失 MACD 柱应显示 —：${line2}`);
+    assert.ok(!line2.includes('MACD0.00'), `卡片不得把缺失 MACD 柱显示为 0.00：${line2}`);
+    const l2Labels = labels(r2.p, 'macd');
+    assert.ok(l2Labels.includes(`DIF ${ind.dif[l2].toFixed(2)}`), `图上应标 DIF 读数：${l2Labels.join(' | ')}`);
+    assert.ok(!l2Labels.some(x => x.startsWith('MACD柱 ')), `图上不得标缺失 MACD 柱：${l2Labels.join(' | ')}`);
+    const detail2 = r2.p.x._pointDetailHtml(dm2.groups.bottom.points[1]);
+    assert.ok(detail2.includes(`DIF：<b>${ind.dif[l2].toFixed(4)}</b>`), `详情应展示生效 DIF：${detail2}`);
+    assert.ok(detail2.includes('MACD柱：<b>—</b>'), `详情 MACD 柱缺失应显示 —：${detail2}`);
+    const ro2 = r2.p.x.techReadout('macd', l2);
+    assert.ok(ro2.includes(`DIF ${ind.dif[l2].toFixed(4)}`) && ro2.includes('MACD柱 —'), `读数缺值应显示 —：${ro2}`);
   });
 
   await test('窄卡片触点坐标：205px 显示宽 / 220px 绘图宽时，点击首尾 K 线日期与 OHLC 正确', async () => {

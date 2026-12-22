@@ -160,12 +160,17 @@ function annotate(title, err) {
       await test('FIR-53 技术辅助四图（002436）：图形/标签在画布内且不溢出', async () => {
         current = 'FIR-53 002436 四图';
         await page.goto(base + '?code=002436');
-        // ?code= 会触发两次自动分析（DOMContentLoaded 800ms 与底部 300ms），等第二次渲染/绘图完成
-        await page.waitForFunction(() => (typeof _analysisRenderEpoch === 'undefined' || _analysisRenderEpoch >= 2) && ['Macd', 'Vol', 'Rsi', 'Boll'].every((s) => {
-          const c = document.getElementById('techChart' + s);
-          return c && c.__tech && c.__tech.W > 0;
-        }), null, { timeout: 20000 });
-        await page.waitForTimeout(200);
+        // ?code= 可能触发两次自动分析（300ms/800ms），等待四图就绪且渲染 epoch 连续 900ms 未变化
+        await page.waitForFunction(() => {
+          const ok = ['Macd', 'Vol', 'Rsi', 'Boll'].every((s) => {
+            const c = document.getElementById('techChart' + s);
+            return c && c.__tech && c.__tech.W > 0;
+          });
+          const epoch = (typeof _analysisRenderEpoch === 'undefined') ? 0 : _analysisRenderEpoch;
+          if (!ok) { window.__fir53Settled = null; return false; }
+          if (!window.__fir53Settled || window.__fir53Settled.epoch !== epoch) { window.__fir53Settled = { epoch, since: Date.now() }; return false; }
+          return Date.now() - window.__fir53Settled.since >= 900;
+        }, null, { timeout: 30000, polling: 100 });
         const res = await page.evaluate(() => {
           const keys = ['Macd', 'Vol', 'Rsi', 'Boll'];
           return {
@@ -199,11 +204,14 @@ function annotate(title, err) {
       await test('FIR-53 技术辅助四图（002959）：点图放大、数据同批、返回原卡片', async () => {
         current = 'FIR-53 002959 放大返回';
         await page.goto(base + '?code=002959');
-        await page.waitForFunction(() => (typeof _analysisRenderEpoch === 'undefined' || _analysisRenderEpoch >= 2) && (() => {
+        await page.waitForFunction(() => {
           const c = document.getElementById('techChartMacd');
-          return c && c.__tech && c.__tech.W > 0 && c.__tech.labels.some((l) => /底背/.test(l.text));
-        })(), null, { timeout: 20000 });
-        await page.waitForTimeout(200);
+          const ok = !!(c && c.__tech && c.__tech.W > 0 && c.__tech.labels.some((l) => /底背/.test(l.text)));
+          const epoch = (typeof _analysisRenderEpoch === 'undefined') ? 0 : _analysisRenderEpoch;
+          if (!ok) { window.__fir53Settled = null; return false; }
+          if (!window.__fir53Settled || window.__fir53Settled.epoch !== epoch) { window.__fir53Settled = { epoch, since: Date.now() }; return false; }
+          return Date.now() - window.__fir53Settled.since >= 900;
+        }, null, { timeout: 30000, polling: 100 });
         const before = await page.evaluate(() => {
           const t = document.getElementById('techChartMacd').__tech;
           return { startIdx: t.startIdx, endIdx: t.endIdx, labels: t.labels.map((l) => l.text) };

@@ -1368,24 +1368,36 @@ function detectMACDDivergence(data, ind) {
     }
   }
 
-  // 顶背离：后一个高点价格更高，但DIF或MACD更低
+  const isFin = v => typeof v === 'number' && Number.isFinite(v);
+  const pair = (a, b) => isFin(a) && isFin(b);
+  const difShift = (earlier, later) => {
+    if (!pair(earlier, later)) return 0;
+    if (Math.abs(earlier) > 1e-12) return (later - earlier) / Math.abs(earlier);
+    return later === earlier ? 0 : (later > earlier ? Infinity : -Infinity);
+  };
+
+  // 顶背离：后一个高点价格更高，但两端有效的DIF或MACD柱更低
   if (highPoints.length >= 2) {
     const h1 = highPoints[highPoints.length - 2];
     const h2 = highPoints[highPoints.length - 1];
-    if (h2.price > h1.price * 1.01 && (h2.dif < h1.dif || h2.macd < h1.macd)) {
-      const strength = Math.min(100, Math.round((h2.price - h1.price) / h1.price * 500 + (h1.dif - h2.dif) / Math.abs(h1.dif) * 30));
+    const difTop = pair(h1.dif, h2.dif) && h2.dif < h1.dif;
+    const macdTop = pair(h1.macd, h2.macd) && h2.macd < h1.macd;
+    if (h2.price > h1.price * 1.01 && (difTop || macdTop)) {
+      const strength = Math.min(100, Math.round((h2.price - h1.price) / h1.price * 500 + -difShift(h1.dif, h2.dif) * 30));
       result.topDivergence = Math.max(30, strength);
       result.topPoints = [h1, h2];
       result.detail = `顶背离：${h1.idx}高点${h1.price.toFixed(2)} → ${h2.idx}高点${h2.price.toFixed(2)}，价格新高但MACD未新高`;
     }
   }
 
-  // 底背离：后一个低点价格更低，但DIF或MACD更高
+  // 底背离：后一个低点价格更低，但两端有效的DIF或MACD柱更高
   if (lowPoints.length >= 2) {
     const l1 = lowPoints[lowPoints.length - 2];
     const l2 = lowPoints[lowPoints.length - 1];
-    if (l2.price < l1.price * 0.99 && (l2.dif > l1.dif || l2.macd > l1.macd)) {
-      const strength = Math.min(100, Math.round((l1.price - l2.price) / l1.price * 500 + (l2.dif - l1.dif) / Math.abs(l1.dif) * 30));
+    const difBottom = pair(l1.dif, l2.dif) && l2.dif > l1.dif;
+    const macdBottom = pair(l1.macd, l2.macd) && l2.macd > l1.macd;
+    if (l2.price < l1.price * 0.99 && (difBottom || macdBottom)) {
+      const strength = Math.min(100, Math.round((l1.price - l2.price) / l1.price * 500 + difShift(l1.dif, l2.dif) * 30));
       result.bottomDivergence = Math.max(30, strength);
       result.bottomPoints = [l1, l2];
       result.detail = result.detail || `底背离：${l1.idx}低点${l1.price.toFixed(2)} → ${l2.idx}低点${l2.price.toFixed(2)}，价格新低但MACD未新低`;
@@ -1797,12 +1809,13 @@ function detectRSIKDJ(data, ind) {
     };
   }
   const prevRsi = isFin(rsiSeries[last-1]) ? rsiSeries[last-1] : null;
-  const prevK = isFin(kSeries[last-1]) ? kSeries[last-1] : k;
-  const prevD = isFin(dSeries[last-1]) ? dSeries[last-1] : d;
+  const prevK = isFin(kSeries[last-1]) ? kSeries[last-1] : null;
+  const prevD = isFin(dSeries[last-1]) ? dSeries[last-1] : null;
   
-  // KDJ金叉/死叉
-  const kdjGolden = prevK <= prevD && k > d;
-  const kdjDeath = prevK >= prevD && k < d;
+  // KDJ金叉/死叉：前后两日的 K、D 都必须有效，缺值不推断交叉
+  const hasPrevKD = prevK != null && prevD != null;
+  const kdjGolden = hasPrevKD && prevK <= prevD && k > d;
+  const kdjDeath = hasPrevKD && prevK >= prevD && k < d;
   
   // RSI超买超卖
   const rsiOverbought = rsi > 70;

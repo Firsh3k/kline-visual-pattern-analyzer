@@ -418,6 +418,89 @@ function assertInside(t, tag) {
     }
   });
 
+  await test('缺值保护：KDJ 前一日 K 或 D 缺失不得推断金叉/死叉', async () => {
+    const base = await render(DOCS.rsi_002594_asof_20260914);
+    const last = base.data.length - 1;
+    const cases = [
+      { name: '前一日 K 缺失（金叉场景）', prev: { k: null, d: 40 }, cur: { rsi: 25, k: 35, d: 30, j: 45 }, forbidden: '超卖区回升（观察）', expectSignal: '弱势区域（观察）' },
+      { name: '前一日 D 缺失（金叉场景）', prev: { k: 20, d: null }, cur: { rsi: 25, k: 35, d: 30, j: 45 }, forbidden: '超卖区回升（观察）', expectSignal: '弱势区域（观察）' },
+      { name: '前一日 K 缺失（死叉场景）', prev: { k: null, d: 70 }, cur: { rsi: 75, k: 60, d: 80, j: 30 }, forbidden: '超买区转弱（观察）', expectSignal: '中性（观察）' },
+      { name: '前一日 D 缺失（死叉场景）', prev: { k: 85, d: null }, cur: { rsi: 75, k: 60, d: 80, j: 30 }, forbidden: '超买区转弱（观察）', expectSignal: '中性（观察）' }
+    ];
+    for (const c of cases) {
+      const bad = clone(DOCS.rsi_002594_asof_20260914);
+      const sr = bad.core.indicators.series;
+      sr.kdj_k[last - 1] = c.prev.k; sr.kdj_d[last - 1] = c.prev.d;
+      sr.rsi[last] = c.cur.rsi; sr.kdj_k[last] = c.cur.k; sr.kdj_d[last] = c.cur.d; sr.kdj_j[last] = c.cur.j;
+      const { p, data } = await render(bad);
+      const ind = p.x.coreIndicatorsFromDoc(bad);
+      const rk = p.x.detectRSIKDJ(data, ind);
+      assert.strictEqual(rk.missing, false, `${c.name}: 末根有效不应判 missing`);
+      assert.strictEqual(rk.kdjGolden, false, `${c.name}: 不得误报金叉`);
+      assert.strictEqual(rk.kdjDeath, false, `${c.name}: 不得误报死叉`);
+      assert.strictEqual(rk.kdjCross, null, `${c.name}: 不得生成 KDJ 交叉标记`);
+      assert.strictEqual(rk.signal, c.expectSignal, `${c.name}: 结论不应因缺值改变`);
+      assert.ok(!rk.detail.includes('KDJ金叉') && !rk.detail.includes('KDJ死叉'), `${c.name}: 说明不得写交叉`);
+      assert.strictEqual(rk.bottomSignal || rk.topSignal, false, `${c.name}: 不应误报超卖回升/超买转弱`);
+      const l = labels(p, 'rsi');
+      assert.ok(!l.some(x => x.includes('KDJ金叉') || x.includes('KDJ死叉')), `${c.name}: 图上不得标交叉：${l.join(' | ')}`);
+      assert.ok(!labels(p, 'rsi').some(x => x.includes(c.forbidden)), `${c.name}: 不得出现 ${c.forbidden}`);
+    }
+    // 有效前后值仍可正常识别交叉
+    const baseInd = base.p.x.coreIndicatorsFromDoc(DOCS.rsi_002594_asof_20260914);
+    const real = base.p.x.detectRSIKDJ(base.data, baseInd);
+    assert.strictEqual(real.kdjCross, 'golden', '有效前后值仍应识别 KDJ 金叉');
+  });
+
+  await test('缺值保护：MACD 背离仅使用两端锚点均有效的指标', async () => {
+    const pre = await render(DOCS.hs_002959);
+    const baseInd = pre.p.x.coreIndicatorsFromDoc(DOCS.hs_002959);
+    const baseDiv = pre.p.x.detectMACDDivergence(pre.data, baseInd);
+    assert.strictEqual(baseDiv.bottomDivergence, 82, '基准 002959 底背离分值不变');
+    const l1 = baseDiv.bottomPoints[0].idx, l2 = baseDiv.bottomPoints[1].idx;
+    const run = async (mut) => {
+      const d = clone(DOCS.hs_002959);
+      mut(d.core.indicators.series);
+      const r = await render(d);
+      return { div: r.p.x.detectMACDDivergence(r.data, r.p.x.coreIndicatorsFromDoc(d)), p: r.p, doc: d };
+    };
+    for (const which of ['first', 'second']) {
+      const r = await run(s => {
+        s.dif[which === 'first' ? l1 : l2] = null;
+        s.macd[l2] = s.macd[l1]; // MACD 柱相同，不应靠缺值 DIF 触发底背离
+      });
+      assert.strictEqual(r.div.bottomDivergence, 0, `底背离：${which} 锚点 DIF 缺失不得误报`);
+      assert.deepStrictEqual(JSON.parse(JSON.stringify(r.div.bottomPoints)), [], `${which} 锚点缺值不应返回背离点`);
+      assert.ok(!r.div.detail.includes('底背离'), '缺值不应写底背离说明');
+      assert.ok(!labels(r.p, 'macd').some(x => x.includes('底背')), '图上不应标底背离');
+    }
+    const rNullMacd = await run(s => { s.macd[l2] = null; s.dif[l2] = s.dif[l1]; });
+    assert.strictEqual(rNullMacd.div.bottomDivergence, 0, '另一端 MACD 缺失且 DIF 相同，不得误报底背离');
+    // DIF 缺失但两端 MACD 柱有效背离：MACD 柱仍可独立参与，且分值有限
+    const rMacdOnly = await run(s => { s.dif[l2] = null; });
+    assert.ok(rMacdOnly.div.bottomDivergence >= 30 && Number.isFinite(rMacdOnly.div.bottomDivergence), '仅 MACD 柱有效背离应可判定且无 NaN');
+    assert.strictEqual(rMacdOnly.div.bottomPoints.length, 2, '有效 MACD 柱背离应保留两锚点');
+    // 顶背离受控数据：两高点价格新高、DIF 未新高、MACD 柱相同；任一锚点 DIF 缺失均不得误报
+    const mkTop = (mut) => {
+      const data = Array.from({ length: 60 }, (_, i) => ({
+        date: `2026-01-${String(i + 1).padStart(2, '0')}`, open: 10, low: 9, close: 10, volume: 100,
+        high: i < 25 ? 10 - Math.abs(i - 10) * 0.2 : 10 - Math.abs(i - 40) * 0.2
+      }));
+      data[10].high = 11; data[40].high = 12;
+      const ind = { dif: Array(60).fill(0), dea: Array(60).fill(0), macd: Array(60).fill(0) };
+      ind.dif[10] = 0.5; ind.dif[40] = 0.4; ind.macd[10] = 0.2; ind.macd[40] = 0.2;
+      mut(ind);
+      return pre.p.x.detectMACDDivergence(data, ind);
+    };
+    assert.ok(mkTop(() => {}).topDivergence > 0, '受控有效顶背离基准应识别');
+    ['first', 'second'].forEach(which => {
+      const div = mkTop(ind => { ind.dif[which === 'first' ? 10 : 40] = null; });
+      assert.strictEqual(div.topDivergence, 0, `顶背离：${which} 锚点 DIF 缺失不得误报`);
+      assert.deepStrictEqual(JSON.parse(JSON.stringify(div.topPoints)), [], '顶背离缺值不应返回锚点');
+    });
+    assert.ok(mkTop(ind => { ind.macd[40] = 0.1; }).topDivergence > 0, '两端 MACD 柱有效背离仍可识别');
+  });
+
   await test('窄卡片触点坐标：205px 显示宽 / 220px 绘图宽时，点击首尾 K 线日期与 OHLC 正确', async () => {
     const { p, data } = await render(DOCS.hs_002959);
     const c = tech(p, 'macd').canvas;
